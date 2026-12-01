@@ -834,7 +834,8 @@ def test_a_node_with_a_null_label_or_file_is_skipped_not_fatal() -> None:
 
 
 def test_a_term_ending_in_a_dot_does_not_resolve_to_an_unnamed_node() -> None:
-    nodes = {"pkg_a_": {"id": "pkg_a_", "label": "", "source_file": "pkg/a.py", "source_location": "L1"}}
+    # The file is named otherwise on purpose: `a.` inside `pkg/a.py` would be a fair path match.
+    nodes = {"pkg_a_": {"id": "pkg_a_", "label": "", "source_file": "pkg/mod.py", "source_location": "L1"}}
     with pytest.raises(SystemExit, match="no node matches"):
         graph_query.resolve_id("a.", nodes)
 

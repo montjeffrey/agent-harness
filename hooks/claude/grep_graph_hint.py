@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sys
 import tempfile
@@ -100,20 +101,55 @@ def symbols_of(pattern: str) -> list[str]:
 
 def _state_path(session_id: str) -> Path:
     digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:16]
-    return Path(tempfile.gettempdir()) / "agent-harness" / "grep-hints" / digest
+    # The temp directory is shared between users on POSIX, so the directory
+    # carries the uid and is created owner-only; Windows' is already per user.
+    owner = f"-{os.getuid()}" if hasattr(os, "getuid") else ""
+    return Path(tempfile.gettempdir()) / f"agent-harness{owner}" / "grep-hints" / digest
+
+
+# What a state file that cannot be trusted is read as: nothing left to spend.
+# Only a missing file is a fresh session; one that is unreadable or is not a
+# budget was not written by this hook, and must not hand the budget back.
+_SPENT = {"hints": MAX_HINTS, "loads": MAX_LOADS, "seen": []}
 
 
 def _read_state(path: Path) -> dict:
     try:
-        state = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return {"hints": 0, "loads": 0, "seen": []}
-    return state if isinstance(state, dict) else {"hints": 0, "loads": 0, "seen": []}
+    except OSError:
+        return dict(_SPENT)
+    try:
+        state = json.loads(text)
+    except ValueError:
+        return dict(_SPENT)
+    if not (isinstance(state, dict)
+            and isinstance(state.get("hints", 0), int)
+            and isinstance(state.get("loads", 0), int)
+            and isinstance(state.get("seen") or [], list)):
+        return dict(_SPENT)
+    return state
 
 
 def _write_state(path: Path, state: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(state), encoding="utf-8")
+    """Written beside the target and moved over it, so a Grep running in
+    parallel reads the old state or the new one, never a truncated file."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    staged = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    staged.write_text(json.dumps(state), encoding="utf-8")
+    os.replace(staged, path)
+
+
+MAX_TEXT = 200
+
+
+def _clean(text: object) -> str:
+    """Graph text made safe to sit inside a one-line hint. Paths, locations
+    and labels come from graph.json, which a repository can ship itself: they
+    are flattened to one line, lose their backticks and are cut short, so
+    they cannot break out of the sentence they are quoted in."""
+    return " ".join(str(text).replace("`", "").split())[:MAX_TEXT]
 
 
 def _harness_first() -> None:
@@ -159,9 +195,9 @@ def hint(symbol: str, graph: dict) -> str:
     sites = graph_query.call_sites(graph, node["id"])
     if not sites:
         return ""
-    where = ", ".join(sites[:MAX_CALL_SITES])
+    where = ", ".join(_clean(site) for site in sites[:MAX_CALL_SITES])
     more = f" (+{len(sites) - MAX_CALL_SITES} more)" if len(sites) > MAX_CALL_SITES else ""
-    return (f"graph: `{symbol}` ({node['source_file']}:{node['source_location']}) is called "
+    return (f"graph: `{symbol}` ({_clean(node['source_file'])}:{_clean(node['source_location'])}) is called "
             f"from {where}{more}. `graph_callers {symbol}` lists callers in one call.")
 
 
@@ -175,10 +211,10 @@ def _several(graph_query, graph: dict, symbol: str, found: list[dict]) -> str:
     # A method is named `Class.method`, which `graph_callers` resolves. A plain
     # function several modules define has no such name -- its node id is only a
     # handle for the follow-up call -- so it is listed by where it is.
-    name = {n["id"]: f"{owner[n['id']]}.{method}" if n["id"] in owner else n["id"] for n in called}
+    name = {n["id"]: _clean(f"{owner[n['id']]}.{method}" if n["id"] in owner else n["id"]) for n in called}
 
     def _row(n: dict) -> str:
-        loc = f"{n['source_file']}:{n['source_location']}"
+        loc = f"{_clean(n['source_file'])}:{_clean(n['source_location'])}"
         count = len(sites[n["id"]])
         calls = f"{count} call site{'s' if count > 1 else ''}"
         return f"`{name[n['id']]}` ({loc}, {calls})" if n["id"] in owner else f"{loc} ({calls})"
