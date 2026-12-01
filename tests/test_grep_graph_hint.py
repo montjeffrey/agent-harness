@@ -190,3 +190,18 @@ def test_main_fails_open_and_silent(monkeypatch: pytest.MonkeyPatch, capsys) -> 
     monkeypatch.setattr("sys.stdin", io.StringIO("{not json"))
     assert hook.main() == 0
     assert capsys.readouterr().out == ""
+
+
+def test_several_plain_functions_are_named_by_where_they_are_not_by_node_id() -> None:
+    # A helper redefined per module has no owning class; its node id is not a name.
+    fn = lambda nid, path: {"id": nid, "label": "formatCurrency()", "source_file": path, "source_location": "L7"}
+    call = lambda target, path: {"source": "caller", "target": target, "relation": "calls",
+                                 "source_file": path, "source_location": "L40"}
+    graph = {
+        "nodes": [fn("src_a_formatcurrency", "src/a.tsx"), fn("src_b_formatcurrency", "src/b.tsx")],
+        "links": [call("src_a_formatcurrency", "src/a.tsx"), call("src_b_formatcurrency", "src/b.tsx")],
+    }
+    assert hook.hint("formatCurrency", graph) == (
+        "graph: 2 definitions of `formatCurrency`; 2 with resolved callers: "
+        "src/a.tsx:L7 (1 call site), src/b.tsx:L7 (1 call site). "
+        "`graph_callers src_a_formatcurrency` lists one's callers.")
