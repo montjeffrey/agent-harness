@@ -31,6 +31,7 @@ HOOK_IMPORTERS = [
     ("claim_guard.py", "_import_work"),
     ("progress_capture_hook.py", "_import_harness"),
     ("handoff_capture_hook.py", "_import_harness"),
+    ("grep_graph_hint.py", "_harness"),
 ]
 
 PROBE = """
