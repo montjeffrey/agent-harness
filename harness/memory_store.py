@@ -5,8 +5,7 @@ module owns the compact append-oriented JSONL side (the proposal inbox) plus
 the machine-scope project registry. Nothing here opens a network socket, and
 nothing is ever summarized by an AI model in this layer.
 
-Two storage scopes (see the design spec under
-``docs/superpowers/specs/2026-07-22-portable-hierarchical-memory-design.md``):
+Two storage scopes:
 
     <project>/.agent-harness/        project-owned, machine-local, never in git
       scope.md                       purpose, boundaries, acceptance criteria
