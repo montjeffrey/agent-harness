@@ -109,7 +109,7 @@ def test_a_symbol_grep_gets_its_call_sites_not_the_definition_grep_just_found(re
     assert text.startswith("graph: `_filter_or_exclude` (pkg/query.py:L952) is called from "
                            "pkg/query.py:L942, pkg/query.py:L950.")
     assert "L952," not in text  # the class's `method` edge is structure, not a call
-    assert "graph_callers _filter_or_exclude" in text
+    assert "graph_callers pkg_query_queryset_filter_or_exclude" in text
 
 
 def test_no_resolved_calls_means_no_hint_rather_than_unused(repo: Path) -> None:

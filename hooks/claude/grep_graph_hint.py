@@ -134,11 +134,23 @@ def _read_state(path: Path) -> dict:
 
 def _write_state(path: Path, state: dict) -> None:
     """Written beside the target and moved over it, so a Grep running in
-    parallel reads the old state or the new one, never a truncated file."""
+    parallel reads the old state or the new one, never a truncated file.
+
+    The staged file is created exclusively under a random name: the
+    directory may already exist and belong to someone else on a shared temp
+    directory, and a predictable name there could be a planted symlink."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    staged = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    staged.write_text(json.dumps(state), encoding="utf-8")
-    os.replace(staged, path)
+    fd, staged = tempfile.mkstemp(dir=str(path.parent), prefix=f"{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(state))
+        os.replace(staged, path)
+    except BaseException:
+        try:
+            os.unlink(staged)
+        except OSError:
+            pass
+        raise
 
 
 MAX_TEXT = 200
@@ -198,7 +210,7 @@ def hint(symbol: str, graph: dict) -> str:
     where = ", ".join(_clean(site) for site in sites[:MAX_CALL_SITES])
     more = f" (+{len(sites) - MAX_CALL_SITES} more)" if len(sites) > MAX_CALL_SITES else ""
     return (f"graph: `{symbol}` ({_clean(node['source_file'])}:{_clean(node['source_location'])}) is called "
-            f"from {where}{more}. `graph_callers {symbol}` lists callers in one call.")
+            f"from {where}{more}. `graph_callers {_clean(node['id'])}` lists callers in one call.")
 
 
 def _several(graph_query, graph: dict, symbol: str, found: list[dict]) -> str:
@@ -274,7 +286,8 @@ def main() -> int:
         if text:
             print(json.dumps({"hookSpecificOutput": {
                 "hookEventName": "PostToolUse", "additionalContext": text}}))
-    except Exception:  # noqa: BLE001 -- a hint must never get in the way of a search
+    except (Exception, SystemExit):  # noqa: BLE001 -- a hint must never get in the way of a search
+        # SystemExit too: load_graph refuses an oversized or vanished graph with one.
         return 0
     return 0
 
