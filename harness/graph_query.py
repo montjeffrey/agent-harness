@@ -447,7 +447,8 @@ def cmd_community(g: dict, term: str) -> list[str]:
     # names it: a fragment can match several.
     return [
         f"{len(hits)} node(s) in communities matching '{term}':",
-        *format_rows([f"{node_line(n)}  ({n['community_name']})" for n in hits]),
+        *format_rows([node_line(n) + (f"  ({n['community_name']})" if n.get("community_name") else "")
+                      for n in hits]),
     ]
 
 
@@ -487,7 +488,7 @@ def cmd_traverse(index: GraphIndex, nid: str, mode: str, depth: int, evidence=No
         if e["relation"] in _NOT_DEPENDENCIES or e[key] == nid:
             continue
         held = direct.get(e[key])
-        if held is None or _RELATION_RANK.get(e["relation"], 1) < _RELATION_RANK.get(held["relation"], 1):
+        if held is None or _edge_order(e) < _edge_order(held):
             direct[e[key]] = e
     ordered = sorted(
         found.items(),
@@ -525,6 +526,13 @@ _RELATION_RANK = {
     "method": 2, "contains": 2,
 }
 _CALL_RELATIONS = frozenset(("calls", "indirect_call"))
+
+
+def _edge_order(e: dict) -> tuple[int, bool]:
+    """Which of two edges to the same neighbour stands for it: the better
+    relation rank, and among equals the call, because only a call carries the
+    call site a caller row shows -- whichever the graph happens to list first."""
+    return (_RELATION_RANK.get(e["relation"], 1), e["relation"] not in _CALL_RELATIONS)
 # A docstring node is linked to the symbol it documents; it is not a
 # dependent, and following it would count every docstring in an impact.
 _NOT_DEPENDENCIES = frozenset(("rationale_for",))
