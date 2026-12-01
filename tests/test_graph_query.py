@@ -861,3 +861,21 @@ def test_utf8_stdout_leaves_a_stream_that_cannot_be_reconfigured_alone(monkeypat
 
     monkeypatch.setattr(graph_query.sys, "stdout", Detached())
     graph_query._utf8_stdout()  # must not raise: the rows are still worth attempting
+
+
+def test_community_rows_survive_a_node_that_has_no_community() -> None:
+    graph = {"nodes": [{"id": "n1", "label": "thing", "source_file": "a.py", "source_location": "L1"}]}
+    assert graph_query.cmd_community(graph, "")[1] == "thing  a.py:L1  [n1]"
+
+
+def test_a_neighbour_that_uses_and_calls_is_shown_by_its_call_whichever_comes_first() -> None:
+    g = _lookup_graph()
+    g["links"] = [
+        {"source": "pkg_query_queryset_exclude", "target": "pkg_query_queryset_filter", "relation": "uses"},
+        {"source": "pkg_query_queryset_exclude", "target": "pkg_query_queryset_filter", "relation": "calls",
+         "source_file": "pkg/query.py", "source_location": "L949"},
+        *g["links"],
+    ]
+    lines = graph_query.cmd_traverse(graph_query.build_index(g), "pkg_query_queryset_filter", "callers", 1)
+    assert "d1  calls  .exclude()  pkg/query.py:L949  [pkg_query_queryset_exclude]" in lines
+    assert not any("note:" in line for line in lines)

@@ -240,3 +240,36 @@ def test_a_state_file_that_is_not_a_budget_stops_hints_instead_of_resetting_them
     path.parent.mkdir(parents=True)
     path.write_text('{"hints": "many", "seen": 5}', encoding="utf-8")
     assert hook.run(_grep(repo, "def _filter_or_exclude")) == ""
+
+
+def test_the_follow_up_names_the_definition_by_id_so_it_cannot_be_ambiguous() -> None:
+    # A second node with the same name and no location is not a definition,
+    # but `graph_callers _filter_or_exclude` would still call it a tie.
+    graph = {**GRAPH, "nodes": [*GRAPH["nodes"], {"id": "pkg_other_filter_or_exclude", "label": "_filter_or_exclude"}]}
+    text = hook.hint("_filter_or_exclude", graph)
+    assert text.endswith("`graph_callers pkg_query_queryset_filter_or_exclude` lists callers in one call.")
+
+
+def test_main_stays_silent_when_the_graph_cannot_be_loaded(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    # load_graph refuses an oversized graph by raising SystemExit, which is not an Exception.
+    def refuse(payload):
+        raise SystemExit("graph.json is over the limit")
+
+    monkeypatch.setattr(hook, "run", refuse)
+    monkeypatch.setattr(hook.sys, "stdin", io.StringIO("{}"))
+    assert hook.main() == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_the_staged_state_file_is_created_exclusively_under_an_unpredictable_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "state" / "abc"
+    made = []
+    real_mkstemp = hook.tempfile.mkstemp
+    monkeypatch.setattr(hook.tempfile, "mkstemp",
+                        lambda **kw: (made.append(kw), real_mkstemp(**kw))[1])
+    hook._write_state(path, {"hints": 1, "loads": 1, "seen": []})
+    assert [Path(kw["dir"]) for kw in made] == [path.parent]
+    assert hook._read_state(path) == {"hints": 1, "loads": 1, "seen": []}
+    assert [p.name for p in path.parent.iterdir()] == ["abc"]
