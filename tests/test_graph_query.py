@@ -769,3 +769,49 @@ def test_definitions_keep_only_the_best_tier() -> None:
     found = graph_query.definitions(_lookup_graph(), "QuerySet")
     assert [n["id"] for n in found] == ["pkg_query_queryset"]  # not the `.queryset()` methods
     assert graph_query.definitions(_lookup_graph(), "QuerySe") == []  # a prefix is not a definition
+
+
+def test_find_ranks_typescript_tests_after_the_code_they_test() -> None:
+    node = lambda nid, path: {"id": nid, "label": "pushInvoice()", "source_file": path, "source_location": "L3"}
+    graph = {"nodes": [
+        node("a_spec", "src/lib/invoice-push.spec.tsx"),
+        node("b_test", "src/lib/invoice-push.test.ts"),
+        node("c_dunder", "src/lib/__tests__/invoice-push.ts"),
+        node("z_lib", "src/lib/invoice-push.ts"),
+    ]}
+    lines = graph_query.cmd_find(graph, "pushInvoice")
+    assert lines[1].endswith("[z_lib]")
+
+
+def test_find_ranks_prose_after_code_at_the_same_match_tier() -> None:
+    graph = {"nodes": [
+        {"id": "a_doc_heading", "label": "Invoices and payments", "source_file": "docs/plans/extract.md",
+         "source_location": "L306"},
+        {"id": "b_test", "label": "InvoicesPageTest", "source_file": "tests/test_page.py", "source_location": "L4"},
+        {"id": "z_page", "label": "InvoicesPage()", "source_file": "src/app/invoices/page.tsx",
+         "source_location": "L5"},
+    ]}
+    lines = graph_query.cmd_find(graph, "Invoice")
+    assert [line.rsplit("[", 1)[1].rstrip("]") for line in lines[1:]] == ["z_page", "b_test", "a_doc_heading"]
+
+
+def test_cli_prints_a_non_ascii_label_when_stdout_is_not_utf8(tmp_path: Path) -> None:
+    # Seen on Windows with output piped to an agent: a heading holding an arrow
+    # ranked first and `print` raised UnicodeEncodeError under cp1252.
+    import os
+    import subprocess
+    import sys
+
+    graph = tmp_path / "graph.json"
+    graph.write_text(json.dumps({"nodes": [
+        {"id": "doc_heading", "label": "Invoices → internal", "source_file": "docs/a.md",
+         "source_location": "L1"}], "links": []}), encoding="utf-8")
+    repo_root = Path(__file__).resolve().parent.parent
+    env = {**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONPATH": str(repo_root)}
+    env.pop("PYTHONUTF8", None)
+    result = subprocess.run(
+        [sys.executable, "-m", "harness.graph_query", "--graph", str(graph), "find", "Invoices"],
+        capture_output=True, env=env, check=False, cwd=tmp_path,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
+    assert "Invoices → internal".encode("utf-8") in result.stdout
