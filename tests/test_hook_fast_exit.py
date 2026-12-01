@@ -274,3 +274,32 @@ def test_repository_root_for_asks_git_once_for_an_ordinary_path(
     work.repository_root_for(tmp_path)
 
     assert len(calls) == 1
+
+
+# --- grep graph hint --------------------------------------------------------
+
+GREP_HINT = REPO_ROOT / "hooks" / "claude" / "grep_graph_hint.py"
+
+
+def _grep(pattern: str, cwd: Path) -> dict:
+    return {"tool_name": "Grep", "session_id": "s1", "cwd": str(cwd), "tool_input": {"pattern": pattern}}
+
+
+def test_grep_hint_for_a_non_symbol_pattern_imports_nothing_and_launches_no_git(
+    repo: Path, isolated_home: Path
+) -> None:
+    out, _ = _hook(GREP_HINT, _grep(r"could not connect to .* after \d+ tries", repo), isolated_home, repo)
+    assert out == {"exit": 0, "git": 0, "harness": []}
+
+
+def test_grep_hint_for_another_tool_imports_nothing(repo: Path, isolated_home: Path) -> None:
+    out, _ = _hook(GREP_HINT, _edit(repo / "a.txt"), isolated_home, repo)
+    assert out == {"exit": 0, "git": 0, "harness": []}
+
+
+def test_grep_hint_in_a_repository_without_a_graph_launches_no_git_and_parses_no_graph(
+    repo: Path, isolated_home: Path
+) -> None:
+    out, _ = _hook(GREP_HINT, _grep("def resolve_id", repo), isolated_home, repo)
+    assert out["exit"] == 0 and out["git"] == 0
+    assert "harness.graph_query" not in out["harness"]
