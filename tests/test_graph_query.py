@@ -815,3 +815,48 @@ def test_cli_prints_a_non_ascii_label_when_stdout_is_not_utf8(tmp_path: Path) ->
     )
     assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
     assert "Invoices → internal".encode("utf-8") in result.stdout
+
+
+@pytest.mark.parametrize("term", ["_filter_or_exclude()", "._filter_or_exclude()", "._filter_or_exclude"])
+def test_a_term_typed_the_way_a_label_is_shown_still_resolves(term: str) -> None:
+    index = graph_query.build_index(_lookup_graph())
+    assert graph_query.resolve_id(term, index.nodes) == "pkg_query_queryset_filter_or_exclude"
+    assert graph_query.cmd_find(_lookup_graph(), term)[1].endswith("[pkg_query_queryset_filter_or_exclude]")
+
+
+def test_a_node_with_a_null_label_or_file_is_skipped_not_fatal() -> None:
+    graph = {"nodes": [
+        {"id": "broken", "label": None, "source_file": None, "source_location": None},
+        {"id": "pkg_thing", "label": "Thing", "source_file": "pkg/thing.py", "source_location": "L1"},
+    ]}
+    assert graph_query.cmd_find(graph, "Thing") == ["1 node(s) match 'Thing':", "Thing  pkg/thing.py:L1  [pkg_thing]"]
+    assert graph_query.definitions(graph, "Thing")[0]["id"] == "pkg_thing"
+
+
+def test_a_term_ending_in_a_dot_does_not_resolve_to_an_unnamed_node() -> None:
+    nodes = {"pkg_a_": {"id": "pkg_a_", "label": "", "source_file": "pkg/a.py", "source_location": "L1"}}
+    with pytest.raises(SystemExit, match="no node matches"):
+        graph_query.resolve_id("a.", nodes)
+
+
+def test_community_rows_say_which_community_matched() -> None:
+    graph = {"nodes": [
+        {"id": "n1", "label": "createUser()", "source_file": "src/users.ts", "source_location": "L10",
+         "community_name": "User API"},
+        {"id": "n2", "label": "listUsers()", "source_file": "src/users.ts", "source_location": "L30",
+         "community_name": "User Admin"},
+    ]}
+    lines = graph_query.cmd_community(graph, "user")
+    assert lines[1] == "createUser()  src/users.ts:L10  [n1]  (User API)"
+    assert lines[2].endswith("(User Admin)")
+
+
+def test_utf8_stdout_leaves_a_stream_that_cannot_be_reconfigured_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Detached:
+        encoding = "cp1252"
+
+        def reconfigure(self, **kwargs):
+            raise ValueError("underlying buffer has been detached")
+
+    monkeypatch.setattr(graph_query.sys, "stdout", Detached())
+    graph_query._utf8_stdout()  # must not raise: the rows are still worth attempting
