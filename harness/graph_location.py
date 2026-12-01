@@ -52,6 +52,19 @@ from pathlib import Path
 
 GRAPH_RELATIVE_PATH = Path("graphify-out") / "graph.json"
 
+# What a session in a repository with a graph is told at start. It is the
+# only per-project pointer to the graph tools: enrollment writes no
+# instruction files, the user-scope protocol is graph-free by design, and
+# agents never told were measured making no graph calls (SWE-bench pilot,
+# 2026-11-02). Printed by the SessionStart memory hook, which runs at user
+# and project scope alike.
+NAV_HINT = (
+    "_agent-harness: this repository has a code graph. Where X is defined: "
+    "`graph_find X`. Who calls X: `graph_callers X` (or `Class.method`). "
+    "One call each, ranked path:line rows; keep Grep for string literals "
+    "and error text._\n"
+)
+
 # Sibling of GRAPH_RELATIVE_PATH, inside the same graphify-out/ directory
 # (kept out of git by enroll's `.git/info/exclude` line). This is the single
 # source of truth for where the optional [semantic] extra's ChromaDB-backed

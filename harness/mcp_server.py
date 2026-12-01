@@ -15,10 +15,10 @@ SDK to be installed. The SDK is imported lazily, inside `main()`, so
 the optional dependency is absent instead of an opaque ImportError.
 
 Tools (all thin wrappers around `harness.graph_query.query`):
-    graph_find      -- search node labels/ids/files for a term
+    graph_find      -- where a symbol is defined, best match first
     graph_node      -- node details + direct edges
-    graph_callers   -- who depends on this node (depth n, default 1)
-    graph_callees   -- what this node depends on (depth n, default 1)
+    graph_callers   -- resolved call sites of a symbol (depth n, default 1)
+    graph_callees   -- what a symbol calls (depth n, default 1)
     graph_impact    -- full transitive blast radius (unbounded depth)
     graph_file      -- nodes defined in files matching a path fragment
     graph_community -- nodes in communities matching a name fragment
@@ -40,7 +40,8 @@ Tools (all thin wrappers around `harness.graph_query.query`):
     work_diff        -- show a task's tracked diff from its immutable base
     work_finish      -- release a completed task's path claims
 
-Graph output is capped by `harness.graph_query.MAX_ROWS` (no separate
+Graph output is capped by `harness.graph_query.MAX_ROWS` (`FIND_ROWS` for
+graph_find, whose rows are ranked candidates rather than a traversal; no separate
 protocol-visible `limit` parameter -- callers get the same row cap the CLI
 already enforces). Memory output is capped by the context packet's own
 character budget.
@@ -79,14 +80,36 @@ TOOL_TO_COMMAND: dict[str, str] = {
 }
 
 TOOL_DESCRIPTIONS: dict[str, str] = {
-    "graph_find": "Search node labels/ids/files for a term in the code graph.",
-    "graph_node": "Show a node's details and its direct in/out edges.",
-    "graph_callers": "List who depends on this node (traversal depth n, default 1).",
-    "graph_callees": "List what this node depends on (traversal depth n, default 1).",
-    "graph_impact": "Full transitive blast radius: every node that transitively depends on this one.",
-    "graph_file": "List nodes defined in files matching a path fragment.",
-    "graph_community": "List nodes in communities matching a name fragment.",
+    "graph_find": (
+        "Where is a class, function or method defined? Give its name (`QuerySet`, "
+        "`_filter_or_exclude`, or `Class.method`); returns ranked path:line rows, "
+        "the exact definition first and library code before tests. One call "
+        "instead of a Grep for `class X`/`def X` plus reading to pick the right hit. "
+        "Use Grep instead for string literals, error messages and config keys."
+    ),
+    "graph_node": "One symbol's definition location and its direct incoming and outgoing links.",
+    "graph_callers": (
+        "Who calls or uses this function, method or class? Returns each resolved "
+        "call site as path:line with its relation (calls, inherits, imports). "
+        "Statically resolved calls only: a method called through an instance "
+        "(obj.method()) is not seen, and the reply says so when nothing resolves "
+        "-- Grep the name for those. `depth` > 1 follows callers of callers."
+    ),
+    "graph_callees": "What does this function or method call? Each callee with its definition path:line.",
+    "graph_impact": (
+        "Everything that transitively depends on a symbol: the blast radius of "
+        "changing it. Large for core classes; prefer graph_callers for a first look."
+    ),
+    "graph_file": "Every class and function a file defines, with lines. Give a path fragment.",
+    "graph_community": "Symbols in a graph cluster whose name matches a fragment.",
 }
+
+# Navigation tools Claude Code loads up front instead of deferring behind
+# ToolSearch. A deferred tool shows the agent only its name, and agents were
+# measured never searching for these (SWE-bench pilot, 2026-11-02); two
+# schemas cost far less context than all 21 would.
+ALWAYS_LOAD = ("graph_find", "graph_callers")
+ALWAYS_LOAD_META = {"anthropic/alwaysLoad": True}
 
 # --graph PATH override, set by main() before the server starts serving.
 _GRAPH_OVERRIDE: Path | None = None
@@ -1043,9 +1066,12 @@ def _build_server():
         return _tool
 
     for name in TOOL_TO_COMMAND:
-        mcp_app.tool(name=name, description=TOOL_DESCRIPTIONS[name])(
-            _make_graph_tool(name)
-        )
+        kwargs = {"meta": ALWAYS_LOAD_META} if name in ALWAYS_LOAD else {}
+        try:
+            register = mcp_app.tool(name=name, description=TOOL_DESCRIPTIONS[name], **kwargs)
+        except TypeError:  # an older mcp SDK without `meta`: the tool is just deferred
+            register = mcp_app.tool(name=name, description=TOOL_DESCRIPTIONS[name])
+        register(_make_graph_tool(name))
 
     def memory_context(
         query: str = "",

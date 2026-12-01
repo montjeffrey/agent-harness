@@ -389,7 +389,8 @@ def test_memory_evidence_breaks_equal_find_matches(graph_file: Path, monkeypatch
         "project_evidence",
         lambda root, graph: {"n3": graph_evidence.NodeEvidence(tasks=({"id": "mem-2", "summary": "Finish it."},))},
     )
-    lines = graph_query.query("find", "createUser", graph=graph_file, memory="on")
+    # Both labels start with "create" -- one match tier -- so evidence decides.
+    lines = graph_query.query("find", "create", graph=graph_file, memory="on")
     assert "n3" in lines[1]
     assert any("memory open task" in line for line in lines)
 
@@ -424,7 +425,7 @@ def test_equal_memory_evidence_uses_node_id_as_a_stable_tiebreaker() -> None:
     ]}
 
     lines = graph_query.cmd_find(graph, "match", evidence)
-    assert lines[1].startswith("n1")
+    assert lines[1].endswith("[n1]")
 
 
 def test_equal_memory_evidence_keeps_callers_depth_order_then_node_id() -> None:
@@ -444,7 +445,7 @@ def test_equal_memory_evidence_keeps_callers_depth_order_then_node_id() -> None:
     }
 
     lines = graph_query.cmd_traverse(index, "target", "callers", 1, evidence)
-    assert lines[1].startswith("d1  n1")
+    assert lines[1].startswith("d1  ") and lines[1].endswith("[n1]")
 
 
 # --- search subcommand: graceful degradation without the [semantic] extra --
@@ -613,3 +614,158 @@ def test_load_graph_refuses_a_file_over_the_size_limit(
     monkeypatch.setattr(graph_query, "MAX_GRAPH_BYTES", 5)
     with pytest.raises(SystemExit, match="over the .* limit"):
         graph_query.load_graph(graph)
+
+
+# --- lookups an agent actually types ------------------------------------------
+# Shaped like a real graphify graph: decorated method labels, slugged ids,
+# test doubles and vendored code reusing library names, docstring nodes.
+
+def _lookup_graph() -> dict:
+    node = lambda nid, label, path, loc: {"id": nid, "label": label, "source_file": path,
+                                          "source_location": loc}
+    return {
+        "nodes": [
+            node("tests_admin_queryset", ".queryset()", "tests/admin.py", "L5"),
+            node("pkg_admin_listfilter_queryset", ".queryset()", "pkg/admin.py", "L48"),
+            node("pkg_query_queryset", "QuerySet", "pkg/query.py", "L184"),
+            node("pkg_query_queryset_filter", ".filter()", "pkg/query.py", "L936"),
+            node("pkg_query_queryset_exclude", ".exclude()", "pkg/query.py", "L948"),
+            node("pkg_query_queryset_filter_or_exclude", "._filter_or_exclude()", "pkg/query.py", "L952"),
+            node("pkg_query_queryset_filter_or_exclude_inplace", "._filter_or_exclude_inplace()",
+                 "pkg/query.py", "L965"),
+            node("tests_models_customqueryset_filter", ".filter()", "tests/models.py", "L36"),
+            node("pkg_static_vendor_select2_query", "Query()", "pkg/static/vendor/select2.js", "L6400"),
+            node("pkg_sql_query_query", "Query", "pkg/sql/query.py", "L136"),
+            node("pkg_templatetags_filter", "filter", "", ""),
+            node("pkg_query_rationale_953", "Docstring of _filter_or_exclude.", "pkg/query.py", "L953"),
+        ],
+        "links": [
+            {"source": "pkg_query_queryset_filter", "target": "pkg_query_queryset_filter_or_exclude",
+             "relation": "calls", "source_file": "pkg/query.py", "source_location": "L942"},
+            {"source": "pkg_query_queryset_exclude", "target": "pkg_query_queryset_filter_or_exclude",
+             "relation": "calls", "source_file": "pkg/query.py", "source_location": "L950"},
+            {"source": "pkg_query_queryset", "target": "pkg_query_queryset_filter_or_exclude",
+             "relation": "method", "source_file": "pkg/query.py", "source_location": "L952"},
+            {"source": "pkg_query_queryset", "target": "pkg_query_queryset_filter", "relation": "method"},
+            {"source": "pkg_query_rationale_953", "target": "pkg_query_queryset_filter_or_exclude",
+             "relation": "rationale_for"},
+        ],
+    }
+
+
+def test_find_puts_the_case_exact_definition_first() -> None:
+    lines = graph_query.cmd_find(_lookup_graph(), "QuerySet")
+    assert lines[1].startswith("QuerySet  pkg/query.py:L184")
+    # Same name in another case next, library before tests.
+    assert lines[2].endswith("[pkg_admin_listfilter_queryset]")
+    assert lines[3].endswith("[tests_admin_queryset]")
+
+
+def test_find_ranks_vendored_code_after_the_library() -> None:
+    lines = graph_query.cmd_find(_lookup_graph(), "Query")
+    assert lines[1].endswith("[pkg_sql_query_query]")
+    assert lines[2].endswith("[pkg_static_vendor_select2_query]")
+
+
+def test_rows_lead_with_label_and_location_not_community() -> None:
+    graph = _lookup_graph()
+    graph["nodes"][2]["community_name"] = "FieldError"
+    row = graph_query.cmd_find(graph, "QuerySet")[1]
+    assert row == "QuerySet  pkg/query.py:L184  [pkg_query_queryset]"
+
+
+def test_find_caps_ranked_rows_tighter_than_traversals() -> None:
+    nodes = [{"id": f"n{i}", "label": f"thing{i}", "source_file": "x.py", "source_location": "1"}
+             for i in range(graph_query.FIND_ROWS + 5)]
+    lines = graph_query.cmd_find({"nodes": nodes}, "thing")
+    assert len(lines) == graph_query.FIND_ROWS + 2
+    assert lines[-1] == "... 5 more (narrow your query)"
+
+
+def test_resolve_prefers_a_unique_exact_name_over_longer_matches() -> None:
+    index = graph_query.build_index(_lookup_graph())
+    assert graph_query.resolve_id("_filter_or_exclude", index.nodes) == "pkg_query_queryset_filter_or_exclude"
+
+
+def test_resolve_accepts_class_dot_method_at_a_slug_boundary() -> None:
+    index = graph_query.build_index(_lookup_graph())
+    # CustomQuerySet.filter's id also contains "queryset_filter"; it must not tie.
+    assert graph_query.resolve_id("QuerySet.filter", index.nodes) == "pkg_query_queryset_filter"
+
+
+def test_ambiguity_lists_located_library_definitions_first() -> None:
+    index = graph_query.build_index(_lookup_graph())
+    with pytest.raises(SystemExit) as exc:
+        graph_query.resolve_id("filter", index.nodes)
+    rows = str(exc.value.code).splitlines()
+    assert "pass the [id] or Class.method" in rows[0]
+    assert rows[1].endswith("[pkg_query_queryset_filter]")
+    assert rows[-1].endswith("[pkg_templatetags_filter]")  # no location: a name, not a definition
+
+
+def test_callers_show_the_call_site_and_relation_calls_first() -> None:
+    index = graph_query.build_index(_lookup_graph())
+    lines = graph_query.cmd_traverse(index, "pkg_query_queryset_filter_or_exclude", "callers", 1)
+    assert lines[0].startswith("3 dependent(s)")  # the docstring node is not a dependent
+    assert lines[1] == "d1  calls  .exclude()  pkg/query.py:L950  [pkg_query_queryset_exclude]"
+    assert lines[2] == "d1  calls  .filter()  pkg/query.py:L942  [pkg_query_queryset_filter]"
+    assert lines[3].startswith("d1  method  QuerySet")
+    assert not any("note:" in line for line in lines)
+
+
+def test_callers_without_resolved_calls_say_so_instead_of_reading_as_unused() -> None:
+    index = graph_query.build_index(_lookup_graph())
+    lines = graph_query.cmd_traverse(index, "pkg_query_queryset_filter", "callers", 1)
+    assert lines[-1].startswith("note: no call sites resolved")
+
+
+def test_traverse_skips_named_relations_only_when_asked() -> None:
+    index = graph_query.build_index(_lookup_graph())
+    start = "pkg_query_queryset_filter_or_exclude"
+    assert "pkg_query_rationale_953" in graph_query.traverse(start, index.in_edges, "source", 1)
+    assert "pkg_query_rationale_953" not in graph_query.traverse(
+        start, index.in_edges, "source", 1, frozenset({"rationale_for"}))
+
+
+def test_call_sites_are_resolved_calls_only() -> None:
+    sites = graph_query.call_sites(_lookup_graph(), "pkg_query_queryset_filter_or_exclude")
+    assert sites == ["pkg/query.py:L942", "pkg/query.py:L950"]  # no `method`, no docstring
+
+
+def _with_links(*links: dict) -> dict:
+    g = _lookup_graph()
+    g["links"] += list(links)
+    return g
+
+
+def test_a_self_call_is_neither_a_call_site_nor_a_caller() -> None:
+    # Seen on sympy: `C89CodePrinter._print_Mul`'s `super()._print_Mul` came out as a call to itself.
+    g = _with_links({"source": "pkg_query_queryset_filter", "target": "pkg_query_queryset_filter",
+                     "relation": "calls", "source_file": "pkg/query.py", "source_location": "L937"})
+    assert graph_query.call_sites(g, "pkg_query_queryset_filter") == []
+    lines = graph_query.cmd_traverse(graph_query.build_index(g), "pkg_query_queryset_filter", "callers", 1)
+    assert lines[-1].startswith("note: no call sites resolved")
+
+
+def test_a_neighbour_linked_twice_is_shown_by_its_call() -> None:
+    g = _with_links({"source": "pkg_query_queryset", "target": "pkg_query_queryset_filter",
+                     "relation": "calls", "source_file": "pkg/query.py", "source_location": "L190"})
+    lines = graph_query.cmd_traverse(graph_query.build_index(g), "pkg_query_queryset_filter", "callers", 1)
+    assert lines[1] == "d1  calls  QuerySet  pkg/query.py:L190  [pkg_query_queryset]"
+    assert not any("note:" in line for line in lines)
+
+
+def test_call_sites_of_and_owners_answer_several_nodes_at_once() -> None:
+    g = _lookup_graph()
+    ids = ["pkg_query_queryset_filter_or_exclude", "pkg_query_queryset_filter", "pkg_sql_query_query"]
+    assert graph_query.call_sites_of(g, ids) == {
+        "pkg_query_queryset_filter_or_exclude": ["pkg/query.py:L942", "pkg/query.py:L950"],
+        "pkg_query_queryset_filter": [], "pkg_sql_query_query": []}
+    assert graph_query.owners(g, ids) == {"pkg_query_queryset_filter_or_exclude": "QuerySet",
+                                          "pkg_query_queryset_filter": "QuerySet"}
+
+
+def test_definitions_keep_only_the_best_tier() -> None:
+    found = graph_query.definitions(_lookup_graph(), "QuerySet")
+    assert [n["id"] for n in found] == ["pkg_query_queryset"]  # not the `.queryset()` methods
+    assert graph_query.definitions(_lookup_graph(), "QuerySe") == []  # a prefix is not a definition
