@@ -157,9 +157,13 @@ def _match_tier(n: dict, term: str) -> int | None:
     `.queryset()` methods), then the exact name in any case, then
     `Class.method`, then a name starting with the term, then a name
     containing it, then an id or file path containing it."""
-    raw = n.get("label", "").strip().lstrip(".").removesuffix("()")
+    raw = _bare_name(n.get("label") or "")
     label = raw.lower()
+    # A term copied from a row (`.filter()`, `filter()`) names the same thing.
+    term = _bare_name(term)
     low = term.lower()
+    if not low:
+        return None
     if raw == term:
         return 0
     if label == low:
@@ -167,7 +171,7 @@ def _match_tier(n: dict, term: str) -> int | None:
     if "." in low:
         owner, _, member = low.rpartition(".")
         # Best effort: graphify ids are slugged module_class_member paths.
-        if label == member:
+        if member and label == member:
             suffix = f"{_slug(owner.rpartition('.')[2])}_{_slug(member)}"
             nid = n["id"].lower()
             if nid == suffix or nid.endswith("_" + suffix):
@@ -176,9 +180,15 @@ def _match_tier(n: dict, term: str) -> int | None:
         return 3
     if low in label:
         return 4
-    if low in n["id"].lower() or low in n.get("source_file", "").lower():
+    if low in n["id"].lower() or low in (n.get("source_file") or "").lower():
         return 5
     return None
+
+
+def _bare_name(text: str) -> str:
+    """A label or a typed term without the decoration graphify gives method
+    and function labels (`.filter()` -> `filter`)."""
+    return text.strip().lstrip(".").removesuffix("()")
 
 
 def _rank_key(n: dict, tier: int, evidence=None) -> tuple:
@@ -187,7 +197,7 @@ def _rank_key(n: dict, tier: int, evidence=None) -> tuple:
     none is a name the graph saw, not a definition), then library code before
     tests and vendored code and those before prose, then id for stability."""
     score = evidence[n["id"]].score if evidence and n["id"] in evidence else 0
-    path = n.get("source_file", "")
+    path = n.get("source_file") or ""
     return (tier, -score, not (path and n.get("source_location")), _path_rank(path), n["id"])
 
 
@@ -432,10 +442,12 @@ def cmd_file(g: dict, term: str) -> list[str]:
 
 def cmd_community(g: dict, term: str) -> list[str]:
     low = term.lower()
-    hits = [n for n in g["nodes"] if low in n.get("community_name", "").lower()]
+    hits = [n for n in g["nodes"] if low in (n.get("community_name") or "").lower()]
+    # The community is what was asked about, so here -- and only here -- a row
+    # names it: a fragment can match several.
     return [
         f"{len(hits)} node(s) in communities matching '{term}':",
-        *format_rows([node_line(n) for n in hits]),
+        *format_rows([f"{node_line(n)}  ({n['community_name']})" for n in hits]),
     ]
 
 
@@ -483,7 +495,7 @@ def cmd_traverse(index: GraphIndex, nid: str, mode: str, depth: int, evidence=No
             kv[1],
             _RELATION_RANK.get(direct[kv[0]]["relation"], 1) if kv[1] == 1 and kv[0] in direct else 1,
             -(evidence[kv[0]].score if evidence and mode in ("callers", "impact") and kv[0] in evidence else 0),
-            _is_secondary_path(index.nodes.get(kv[0], {}).get("source_file", "")),
+            _is_secondary_path(index.nodes.get(kv[0], {}).get("source_file") or ""),
             kv[0],
         ),
     )
@@ -739,7 +751,10 @@ def _utf8_stdout() -> None:
     encoding = (getattr(sys.stdout, "encoding", None) or "").lower().replace("-", "")
     reconfigure = getattr(sys.stdout, "reconfigure", None)
     if encoding != "utf8" and reconfigure is not None:
-        reconfigure(encoding="utf-8")
+        try:
+            reconfigure(encoding="utf-8")
+        except (ValueError, OSError):
+            pass  # a detached or closed stream: print as it is rather than not at all
 
 
 if __name__ == "__main__":
