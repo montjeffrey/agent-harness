@@ -116,12 +116,25 @@ def _write_state(path: Path, state: dict) -> None:
     path.write_text(json.dumps(state), encoding="utf-8")
 
 
-def _harness():
+def _harness_first() -> None:
     # The harness beside this file, never a stale install found first on
     # sys.path; see memory_context_hook._harness.
     root = str(Path(__file__).resolve().parents[2])
     if sys.path[:1] != [root]:
         sys.path.insert(0, root)
+
+
+def _graph_location():
+    """Only what finding the graph needs, so a symbol Grep in a repository
+    with no graph never pays for the query module."""
+    _harness_first()
+    from harness import graph_location
+
+    return graph_location
+
+
+def _harness():
+    _harness_first()
     from harness import graph_location, graph_query
 
     return graph_location, graph_query
@@ -159,10 +172,18 @@ def _several(graph_query, graph: dict, symbol: str, found: list[dict]) -> str:
         return ""
     method = symbol.rpartition(".")[2]
     owner = graph_query.owners(graph, [n["id"] for n in called])
+    # A method is named `Class.method`, which `graph_callers` resolves. A plain
+    # function several modules define has no such name -- its node id is only a
+    # handle for the follow-up call -- so it is listed by where it is.
     name = {n["id"]: f"{owner[n['id']]}.{method}" if n["id"] in owner else n["id"] for n in called}
-    where = ", ".join(f"`{name[n['id']]}` ({n['source_file']}:{n['source_location']}, "
-                      f"{len(sites[n['id']])} call site{'s' if len(sites[n['id']]) > 1 else ''})"
-                      for n in called[:MAX_LOCATIONS])
+
+    def _row(n: dict) -> str:
+        loc = f"{n['source_file']}:{n['source_location']}"
+        count = len(sites[n["id"]])
+        calls = f"{count} call site{'s' if count > 1 else ''}"
+        return f"`{name[n['id']]}` ({loc}, {calls})" if n["id"] in owner else f"{loc} ({calls})"
+
+    where = ", ".join(_row(n) for n in called[:MAX_LOCATIONS])
     more = f" (+{len(called) - MAX_LOCATIONS} more)" if len(called) > MAX_LOCATIONS else ""
     return (f"graph: {len(found)} definitions of `{symbol}`; {len(called)} with resolved callers: "
             f"{where}{more}. `graph_callers {name[called[0]['id']]}` lists one's callers.")
@@ -177,11 +198,11 @@ def run(payload: dict) -> str:
     symbols = symbols_of(pattern) if isinstance(pattern, str) else []
     if not symbols:
         return ""
-    graph_location, graph_query = _harness()
     cwd = payload.get("cwd")
-    graph_path = graph_location.find_graph_in_repo(Path(cwd) if isinstance(cwd, str) and cwd else None)
+    graph_path = _graph_location().find_graph_in_repo(Path(cwd) if isinstance(cwd, str) and cwd else None)
     if graph_path is None:
         return ""
+    _, graph_query = _harness()
     session_id = payload.get("session_id")
     if not isinstance(session_id, str) or not session_id:
         return _first_hint(symbols, graph_query.load_graph(graph_path))
