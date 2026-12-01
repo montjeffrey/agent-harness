@@ -119,8 +119,12 @@ def _slug(text: str) -> str:
 
 
 _SECONDARY_DIRS = frozenset(
-    ("test", "tests", "testing", "vendor", "vendored", "node_modules", "third_party", "site-packages")
+    ("test", "tests", "testing", "__tests__", "__mocks__", "vendor", "vendored", "node_modules",
+     "third_party", "site-packages")
 )
+# `invoice.test.ts`, `page.spec.tsx`: the JavaScript and TypeScript spelling of a test file.
+_TEST_FILE = re.compile(r"\.(?:test|spec)\.[a-z]+$")
+_PROSE_SUFFIXES = (".md", ".mdx", ".rst", ".txt", ".adoc")
 
 
 def _is_secondary_path(path: str) -> bool:
@@ -129,7 +133,17 @@ def _is_secondary_path(path: str) -> bool:
     parts = path.replace("\\", "/").lower().split("/")
     name = parts[-1] if parts else ""
     return (any(p in _SECONDARY_DIRS for p in parts[:-1])
-            or name.startswith("test_") or name.endswith(("_test.py", ".min.js")))
+            or name.startswith("test_") or name.endswith(("_test.py", ".min.js"))
+            or _TEST_FILE.search(name) is not None)
+
+
+def _path_rank(path: str) -> int:
+    """Where a hit's file stands among equal matches: library code, then tests
+    and vendored code, then prose -- a document heading that happens to start
+    with the term is the least likely thing a symbol lookup wants."""
+    if path.lower().endswith(_PROSE_SUFFIXES):
+        return 2
+    return int(_is_secondary_path(path))
 
 
 # `_match_tier` value for a `Class.method` hit; tiers at or below it name the
@@ -171,10 +185,10 @@ def _rank_key(n: dict, tier: int, evidence=None) -> tuple:
     """Shared ordering for find hits and ambiguity lists: match quality, then
     memory evidence, then nodes with a source location (a bare `filter` with
     none is a name the graph saw, not a definition), then library code before
-    tests and vendored code, then id for stability."""
+    tests and vendored code and those before prose, then id for stability."""
     score = evidence[n["id"]].score if evidence and n["id"] in evidence else 0
     path = n.get("source_file", "")
-    return (tier, -score, not (path and n.get("source_location")), _is_secondary_path(path), n["id"])
+    return (tier, -score, not (path and n.get("source_location")), _path_rank(path), n["id"])
 
 
 # Edge-list container key: canonical graphify graphs use "links" (matching
@@ -711,9 +725,21 @@ def main(argv: list[str] | None = None) -> int:
             print(exc.code, file=sys.stderr)
             return 1
         return exc.code if isinstance(exc.code, int) else 1
+    _utf8_stdout()
     for line in lines:
         print(line)
     return 0
+
+
+def _utf8_stdout() -> None:
+    """Labels come from source and documents and may hold any character; a
+    piped stdout on Windows defaults to the ANSI code page, where `print`
+    raises on the first one outside it. Graph rows are read by agents, so
+    they are written as UTF-8 whatever the pipe's default is."""
+    encoding = (getattr(sys.stdout, "encoding", None) or "").lower().replace("-", "")
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if encoding != "utf8" and reconfigure is not None:
+        reconfigure(encoding="utf-8")
 
 
 if __name__ == "__main__":

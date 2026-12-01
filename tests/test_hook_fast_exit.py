@@ -288,7 +288,7 @@ def _grep(pattern: str, cwd: Path) -> dict:
 def test_grep_hint_for_a_non_symbol_pattern_imports_nothing_and_launches_no_git(
     repo: Path, isolated_home: Path
 ) -> None:
-    out, _ = _hook(GREP_HINT, _grep("could not connect to .* after \d+ tries", repo), isolated_home, repo)
+    out, _ = _hook(GREP_HINT, _grep(r"could not connect to .* after \d+ tries", repo), isolated_home, repo)
     assert out == {"exit": 0, "git": 0, "harness": []}
 
 
