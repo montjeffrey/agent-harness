@@ -960,11 +960,10 @@ the scope the flag does not default to:
 [memory] 6 machine proposals unreviewed, oldest 23d -- run `agent-harness-memory review --scope machine`
 ```
 
-Also not yet included, each tracked separately in `ROADMAP.md`: scope-drift
-detection, cross-project relationship proposals, contradiction detection, and
-the optional AI summarization pass. Task and blocker state needs no
-reconciliation here -- `review` and the task tools already enforce those
-transitions at write time.
+Also not yet included: scope-drift detection, cross-project relationship
+proposals, contradiction detection, and the optional AI summarization pass.
+Task and blocker state needs no reconciliation here -- `review` and the task
+tools already enforce those transitions at write time.
 
 Exit codes: `0` success, `1` nothing to do (e.g. `status` before `init`),
 `2` input rejected.

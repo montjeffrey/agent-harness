@@ -1,7 +1,6 @@
 """Accounting, memory-pressure tiers, and crash cleanup for the MCP gate.
 
-Phase 1 of the usage-aware resource gate (see
-`docs/superpowers/specs/2026-10-30-usage-aware-resource-gate-design.md`):
+Phase 1 of the usage-aware resource gate:
 
 * **Tiers and pressure.** A machine's total RAM picks a `MemoryTier`; free
   RAM against that tier's watermarks gives a pressure level, and the level
