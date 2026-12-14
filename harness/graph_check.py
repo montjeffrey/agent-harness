@@ -3,14 +3,15 @@
 Claude Code runs this at session start with hook JSON on stdin ({"cwd": ...}).
 Anything printed to stdout is injected into the agent's context.
 
-When the graph was built at a different commit than HEAD, or is corrupt, this
-starts ONE detached background refresh (`harness.graph_auto`) and tells the
-session in a single line. A missing graph is built the same way, but only in a
-repository this machine enrolled (or a linked worktree of one that has a
-graph), so the hook can be installed for every project without side effects.
-The refresh is `graphify update` only: AST-based, local, no model call, no API
-key. It never blocks the session, runs one at a time, and backs off after a
-failure. Set AGENT_HARNESS_GRAPH_AUTO=0 to turn it off; the hook then only
+When the graph was built at a different commit than HEAD, is corrupt, or is
+missing, this starts ONE detached background refresh (`harness.graph_auto`)
+and tells the session in a single line -- but only in a repository this
+machine enrolled, or a linked worktree of one, and only when `graphify-out/`
+is git-ignored. Consent comes from the machine registry, never from the
+repository, so the hook can be installed for every project without side
+effects. The refresh is `graphify update` only: AST-based, local, no model
+call, and credential-looking variables are removed from its environment. It
+never blocks the session, runs one at a time, and backs off after a failure. Set AGENT_HARNESS_GRAPH_AUTO=0 to turn it off; the hook then only
 reports, with the exact manual command.
 
 `--user-scope` (for a hook installed once for all projects): a repository that
@@ -46,29 +47,29 @@ def find_graph(start: Path) -> Path | None:
     return graph_location.find_graph_in_repo(start)
 
 
-def _build_eligibility(root: Path) -> tuple[bool, bool]:
-    """`(may build a missing graph, root is a linked worktree)`.
+def _eligibility(root: Path) -> tuple[bool, bool]:
+    """`(may refresh automatically, root is a linked worktree)`.
 
-    A repository qualifies when this machine enrolled it, or when it is a
-    linked worktree whose primary checkout has a graph or is enrolled -- the
-    worktree then gets its own graph so answers match the code edited there.
+    Consent comes from this machine's registry, never from the repository: a
+    cloned repository can ship a graph, a `.agent-harness/` folder or anything
+    else. A repository qualifies when this machine enrolled it, or when it is
+    a linked worktree whose primary checkout is enrolled -- the worktree then
+    gets its own graph so answers match the code edited there.
     """
     common = memory_store.git_common_dir(root)
     primary = common.parent if common is not None and common.name == ".git" else None
     linked = primary is not None and primary.resolve() != root.resolve()
     if memory_store.is_enrolled(root):
         return True, linked
-    if linked and primary is not None:
-        has_graph = (primary / graph_location.GRAPH_RELATIVE_PATH).exists()
-        if has_graph or memory_store.is_enrolled(primary):
-            return True, True
+    if linked and primary is not None and memory_store.is_enrolled(primary):
+        return True, True
     return False, linked
 
 
 def _missing_graph(cwd: Path, user_scope: bool) -> str | None:
     repo = graph_location.find_repo_root(cwd)
     if repo is not None:
-        eligible, linked = _build_eligibility(repo)
+        eligible, linked = _eligibility(repo)
         if eligible:
             outcome = graph_auto.request_refresh(repo, allow_build=True)
             if outcome.decision is Decision.STARTED and linked:
@@ -109,9 +110,10 @@ def check(cwd: Path, *, user_scope: bool = False) -> str | None:
     repo_root = graph_path.parent.parent
     repo_root_q = _quote_for_display(str(repo_root))
 
-    outcome = graph_auto.request_refresh(repo_root)
-    if outcome.decision in _REPORTED:
-        return graph_auto.describe(outcome, repo_root)
+    if _eligibility(repo_root)[0]:
+        outcome = graph_auto.request_refresh(repo_root)
+        if outcome.decision in _REPORTED:
+            return graph_auto.describe(outcome, repo_root)
 
     health = graph_location.report_health(graph_path, repo_root)
 
@@ -152,21 +154,27 @@ def check(cwd: Path, *, user_scope: bool = False) -> str | None:
     return None
 
 
+def _cwd_from_stdin() -> Path:
+    """The hook payload's `cwd`, or the process's own when it is absent or unusable."""
+    try:
+        cwd = json.load(sys.stdin).get("cwd")
+    except Exception:  # noqa: BLE001 -- undecodable, empty or non-object stdin
+        return Path.cwd()
+    return Path(cwd) if isinstance(cwd, str) and cwd else Path.cwd()
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = sys.argv[1:] if argv is None else argv
-    user_scope = "--user-scope" in args
+    """Always returns 0: a session must never be blocked by this check."""
     try:
-        payload = json.load(sys.stdin)
-        cwd = Path(payload.get("cwd") or Path.cwd())
-    except (json.JSONDecodeError, OSError, AttributeError):
-        cwd = Path.cwd()
-    try:
-        message = check(cwd, user_scope=user_scope)
+        args = sys.argv[1:] if argv is None else argv
+        message = check(_cwd_from_stdin(), user_scope="--user-scope" in args)
+        if message:
+            print(message)
     except Exception as exc:  # noqa: BLE001 -- never block a session start
-        print(f"[agent-harness] graph check skipped ({exc})", file=sys.stderr)
-        return 0
-    if message:
-        print(message)
+        try:
+            print(f"[agent-harness] graph check skipped ({exc})", file=sys.stderr)
+        except Exception:  # noqa: BLE001 -- even a broken stderr must not fail the hook
+            pass
     return 0
 
 

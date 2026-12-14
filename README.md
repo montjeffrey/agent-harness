@@ -22,8 +22,9 @@ portable capabilities inside any project:
    blocks direct reads of `graph.json` and redirects to the query CLI, plus
    guidance baked into the instruction block.
 6. **Self-healing graph checks** -- a SessionStart hook (Claude Code) that
-   detects a stale graph at the start of every session, starts a local
-   background refresh itself, and tells the session in one line.
+   detects a stale graph at the start of every session and, in repositories
+   enrolled on this machine, starts a local background refresh itself and
+   tells the session in one line (elsewhere it reports the manual command).
 
 This project only *generalizes* tooling -- it does not replace project-specific
 CI, git hooks, or CRM/business logic. Install it into any repo with one
@@ -286,19 +287,26 @@ python harness/graph_refresh.py <repo-root>          # fast: AST update + commun
 python harness/graph_refresh.py <repo-root> --full   # full LLM re-documentation
 ```
 
-**Automatic refresh.** The SessionStart graph check refreshes a stale graph by itself. It triggers
-when the graph was built at a different commit than HEAD (or is corrupt), or
-when the graph is missing in a repository enrolled on this machine; uncommitted
-edits neither trigger nor suppress it. It starts one detached background
-`graphify update` and tells the session in one line. That pass is AST-only: no
-model is called and no API key is read, even when a backend is configured, so
-community names from an earlier model-backed `label` pass may revert to
-placeholders until the next manual refresh. Only one refresh runs at a time
-(a lock in `graphify-out/`), a failed attempt is not repeated for the same
-commit for an hour, and its log and state are `graphify-out/.auto-refresh.log`
-and `graphify-out/.auto-refresh.json`. A linked git worktree whose primary
-checkout has a graph gets its own graph. Set `AGENT_HARNESS_GRAPH_AUTO=0` to
-turn it off; the hook then only reports the manual command.
+**Automatic refresh.** The SessionStart graph check refreshes the graph by
+itself, but only in repositories enrolled on this machine and their linked git
+worktrees (a worktree gets its own graph), and only when `graphify-out/` is
+git-ignored and not a symbolic link. Elsewhere it just reports the manual
+command, because a cloned repository cannot grant itself that consent. It
+triggers when the graph was built at a different commit than HEAD, is corrupt,
+or is missing; uncommitted edits neither trigger nor suppress it. It starts
+one detached background `graphify update` and tells the session in one line.
+That pass is AST-only: no model is called, and variables whose names look like
+credentials (key, token, secret, password) are removed from the worker's
+environment, even when a backend is configured. Community names from an
+earlier model-backed `label` pass may revert to placeholders until the next
+manual refresh. The semantic index is updated only when one already exists.
+Only one refresh runs at a time (a lock in `graphify-out/`). After a refresh
+that failed, or that succeeded but left the graph behind, the session is told
+and nothing retries for that commit until an hour passes or you run
+`python harness/graph_auto.py run <repo-root>` by hand. The log and state are
+`graphify-out/.auto-refresh.log` and `graphify-out/.auto-refresh.json`. Set
+`AGENT_HARNESS_GRAPH_AUTO=0` to turn it off; the hook then only reports the
+manual command.
 
 For a new project, use the repairable one-command route instead of running
 individual graphify steps yourself:

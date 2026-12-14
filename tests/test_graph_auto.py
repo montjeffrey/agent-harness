@@ -661,7 +661,7 @@ def test_existing_index_is_updated_in_a_filtered_child_with_a_deadline(
 
     assert seen["index"] == []  # never in-process
     update, child = seen["runs"]
-    assert "graphify" in update[0:4]
+    assert update[0][3] == "graphify" and update[0][4] == "update"
     assert child[0][0] == sys.executable and child[0][1] == "-c"
     assert child[0][-2:] == [str(graph_auto.HARNESS_ROOT), str(tmp_path)]
     env = child[1]["env"]
