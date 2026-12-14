@@ -861,9 +861,32 @@ def test_a_key_cache_that_cannot_be_opened_stops_instead_of_making_a_new_salt() 
     salted projects. Not being able to tell is not a first use."""
     cache = telemetry_export._key_cache_path()
     cache.mkdir(parents=True)  # opening it fails with an OS error on every platform
-    with pytest.raises(telemetry_store.KeySaltError):
+    with pytest.raises(telemetry_store.KeySaltError) as exc:
         telemetry_store.key_salt()
     assert not telemetry_store.key_salt_path().exists()
+    # Not knowing is no reason to delete the cache: it may list real sources.
+    message = str(exc.value)
+    assert "delete" not in message
+    assert "run the command again" in message and "--set-salt" in message
+
+
+def test_a_salt_that_is_set_without_its_marker_is_reported(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Without the marker a later loss would go unnoticed, so say so now."""
+    blocker = tmp_path / "a-file"
+    blocker.write_text("", encoding="utf-8")
+    monkeypatch.setattr(telemetry_store, "key_salt_marker_path", lambda: blocker / "marker")
+    with pytest.raises(telemetry_store.KeySaltError, match="again") as exc:
+        telemetry_store.set_key_salt(SALT_A)
+    assert SALT_A not in str(exc.value)
+    assert telemetry_store.key_salt_path().read_text(encoding="utf-8").strip() == SALT_A  # the salt itself is set
+
+
+def test_reading_a_salt_never_fails_because_of_the_marker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    telemetry_store.set_key_salt(SALT_A)
+    blocker = tmp_path / "a-file"
+    blocker.write_text("", encoding="utf-8")
+    monkeypatch.setattr(telemetry_store, "key_salt_marker_path", lambda: blocker / "marker")
+    assert telemetry_store.key_salt() == bytes.fromhex(SALT_A)
 
 
 def test_an_empty_salt_file_is_reported_as_a_possibly_interrupted_first_use() -> None:
@@ -873,6 +896,7 @@ def test_an_empty_salt_file_is_reported_as_a_possibly_interrupted_first_use() ->
     with pytest.raises(telemetry_store.KeySaltError, match="salt file is empty") as exc:
         telemetry_store.key_salt()
     assert "--set-salt" in str(exc.value) and "interrupted" in str(exc.value)
+    assert str(telemetry_store.key_salt_marker_path()) in str(exc.value)  # both files to delete are named
     assert path.read_bytes() == b""
 
 
