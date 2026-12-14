@@ -1069,6 +1069,70 @@ def test_files_tracked_under_the_output_folder_are_refused(tmp_path: Path) -> No
     assert calls == []
 
 
+# --- which kind of checkout a folder is, read without running git ---------------------
+
+
+def _fake_linked(primary: Path, worktree: Path, gitdir: str | None = None) -> None:
+    admin = primary / ".git" / "worktrees" / "wt"
+    admin.mkdir(parents=True, exist_ok=True)
+    worktree.mkdir(parents=True, exist_ok=True)
+    (worktree / ".git").write_text(f"gitdir: {gitdir or admin}\n", encoding="utf-8")
+
+
+def test_checkout_kind_reads_the_dot_git_entry(tmp_path: Path) -> None:
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert graph_auto.checkout_kind(plain) == ("none", None)
+
+    primary = tmp_path / "primary"
+    (primary / ".git").mkdir(parents=True)
+    assert graph_auto.checkout_kind(primary) == ("primary", None)
+
+    worktree = tmp_path / "wt"
+    _fake_linked(primary, worktree)
+    kind, found = graph_auto.checkout_kind(worktree)
+    assert kind == "linked" and found is not None and found.resolve() == primary.resolve()
+
+
+def test_checkout_kind_accepts_a_relative_gitdir(tmp_path: Path) -> None:
+    primary = tmp_path / "primary"
+    worktree = tmp_path / "wt"
+    _fake_linked(primary, worktree, gitdir="../primary/.git/worktrees/wt")
+    kind, found = graph_auto.checkout_kind(worktree)
+    assert kind == "linked" and found is not None and found.resolve() == primary.resolve()
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["gitdir: ../.git/modules/sub\n", "gitdir: ../outer/.git\n", "not a gitfile\n", "", "gitdir:\n"],
+    ids=["submodule", "separate-git-dir", "garbage", "empty", "no-path"],
+)
+def test_checkout_kind_is_other_for_anything_that_is_not_a_worktree(tmp_path: Path, content: str) -> None:
+    (tmp_path / "outer" / ".git" / "modules" / "sub").mkdir(parents=True)
+    folder = tmp_path / "outer" / "sub"
+    folder.mkdir()
+    (folder / ".git").write_text(content, encoding="utf-8")
+    assert graph_auto.checkout_kind(folder) == ("other", None)
+
+
+def test_checkout_kind_needs_a_real_primary_git_folder(tmp_path: Path) -> None:
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    (worktree / ".git").write_text(f"gitdir: {tmp_path / 'gone' / '.git' / 'worktrees' / 'wt'}\n", encoding="utf-8")
+    assert graph_auto.checkout_kind(worktree) == ("other", None)
+
+
+def test_a_linked_worktree_is_never_refreshed_or_built(tmp_path: Path) -> None:
+    primary = tmp_path / "primary"
+    _repo(primary)
+    worktree = tmp_path / "wt"
+    _fake_linked(primary, worktree)
+    calls: list[Path] = []
+    outcome = _request(worktree, calls, allow_build=True)
+    assert outcome.decision is Decision.UNAVAILABLE and "primary checkout" in outcome.detail
+    assert calls == []
+
+
 # --- describe ------------------------------------------------------------------------------
 
 
