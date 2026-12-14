@@ -523,6 +523,9 @@ def cmd_machine(args: argparse.Namespace) -> int:
         # label and export target as they were. `-` reads stdin, which keeps
         # the secret out of shell history and the process list; the read is
         # bounded so a wrong pipe cannot stall on an endless stream.
+        if args.set_salt != "-":
+            print("warning: a salt given on the command line stays in shell history and the process list; "
+                  "next time use `--set-salt -` and paste it on stdin", file=sys.stderr)
         value = sys.stdin.readline(1024) if args.set_salt == "-" else args.set_salt
         try:
             salt = telemetry_store.parse_key_salt(value)

@@ -226,7 +226,7 @@ def compute_project_key(project: str | None, salt: bytes | None = None) -> str |
 
 
 def _key_cache_path() -> Path:
-    return telemetry_store.telemetry_dir() / "project_keys.json"
+    return telemetry_store.key_cache_path()
 
 
 def _is_source(value: object) -> bool:
