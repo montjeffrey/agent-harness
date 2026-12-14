@@ -9,17 +9,22 @@ Two fields change on the way out, because the export is meant to be read on
 other machines:
 
 - `source` (a local transcript path) is dropped.
-- `project` (a local path) becomes a stable key that is the same on every
-  machine: ``git:<hash>`` of the normalised git remote URL when the project
-  is a git checkout with a remote, else ``dir:<hash>`` of the directory
-  basename. Remote URLs are read from ``.git/config`` directly; no git
-  process is started (a git subprocess stalls inside the MCP server, and a
-  hook should not pay for one either).
+- `project` (a local path) becomes a stable key: ``git2:<mac>`` of the
+  normalised git remote URL when the project is a git checkout with a
+  remote, else ``dir2:<mac>`` of the directory basename. The MAC is
+  HMAC-SHA256 under a secret salt kept in ``~/.agent-harness`` and never
+  exported, so a reader of the export cannot confirm a guessed project
+  name by hashing it. Keys match across machines that share the salt
+  (``machine --show-salt`` / ``--set-salt``). Remote URLs are read from
+  ``.git/config`` directly; no git process is started (a git subprocess
+  stalls inside the MCP server, and a hook should not pay for one either).
+  Unsalted ``git:``/``dir:`` keys from before the salt are dropped, never
+  passed through.
 
-Keys are cached in ``~/.agent-harness/telemetry/project_keys.json`` the first
-time a path is seen, so a project keeps its key after its checkout is
-deleted. Without the cache a removed clone would fall back from ``git:`` to
-``dir:`` and split its history in two.
+Sources are cached in ``~/.agent-harness/telemetry/project_keys.json`` the
+first time a path is seen, so a project keeps its key after its checkout is
+deleted. Without the cache a removed clone would fall back from ``git2:`` to
+``dir2:`` and split its history in two.
 
 Each export rewrites this machine's month files in full from the local store
 (the store is append-only and keeps all history), so running it twice never
@@ -30,6 +35,7 @@ an idle machine causes no sync traffic.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -40,7 +46,12 @@ from urllib.parse import urlsplit
 
 from harness import atomicwrite, telemetry_store
 
-KEY_PREFIXES: tuple[str, ...] = ("git:", "dir:")
+KEY_PREFIXES: tuple[str, ...] = ("git2:", "dir2:")
+# Plain sha256 keys written before the salt. A guessed name could be matched
+# against them, so they are dropped rather than passed through.
+LEGACY_KEY_PREFIXES: tuple[str, ...] = ("git:", "dir:")
+KEY_HEX_CHARS = 16
+_KEY_SHAPE = re.compile(rf"(?:git2|dir2):[0-9a-f]{{{KEY_HEX_CHARS}}}")
 
 # Fields that only mean something on the machine that wrote them.
 _EXPORT_DROP: tuple[str, ...] = ("source",)
@@ -57,7 +68,15 @@ _SCP_LIKE = re.compile(r"^(?:[^@/\\]+@)?([^:/\\]{2,}):(?!//)(.+)$")
 
 
 def is_project_key(value: object) -> bool:
-    return isinstance(value, str) and value.startswith(KEY_PREFIXES)
+    """A salted key exactly as `key_for_source` makes it. Only these pass
+    through unchanged; a look-alike such as ``git2:github.com/me/x`` is
+    treated as a path, so plaintext can never ride out under a key prefix."""
+    return isinstance(value, str) and _KEY_SHAPE.fullmatch(value) is not None
+
+
+def is_legacy_project_key(value: object) -> bool:
+    """An unsalted key from before the salt: never exported or trusted again."""
+    return isinstance(value, str) and value.startswith(LEGACY_KEY_PREFIXES)
 
 
 def _find_git_dir(start: Path) -> Path | None:
@@ -167,40 +186,88 @@ def _basename(project: str) -> str:
     return re.split(r"[\\/]", project.rstrip("\\/"))[-1].lower()
 
 
-def _digest(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+def project_source(project: str) -> str | None:
+    """What a project's key is made from: ``git:<host/owner/repo>`` or
+    ``dir:<basename>``. Local only: it names the project in the clear."""
+    url = git_remote_url(Path(project))
+    if url:
+        return "git:" + normalize_remote(url)
+    base = _basename(project)
+    return "dir:" + base if base else None
 
 
-def compute_project_key(project: str | None) -> str | None:
-    """The cross-machine key for a local project path (uncached)."""
+def key_for_source(source: str, salt: bytes) -> str:
+    """The exported key for `source`: HMAC-SHA256 under the user's salt.
+
+    A plain hash of a remote URL or folder name can be matched by anyone who
+    guesses the name; with the salt kept off the export, the key reveals
+    nothing without it. The source's own ``git:``/``dir:`` tag is inside the
+    MAC, so the two kinds can never collide.
+    """
+    kind = "git2:" if source.startswith("git:") else "dir2:"
+    return kind + hmac.new(salt, source.encode("utf-8"), hashlib.sha256).hexdigest()[:KEY_HEX_CHARS]
+
+
+def compute_project_key(project: str | None, salt: bytes | None = None) -> str | None:
+    """The cross-machine key for a local project path (uncached).
+
+    `salt` defaults to this user's salt, made on first use.
+    """
     if not project or not isinstance(project, str):
         return None
     if is_project_key(project):
         return project
-    url = git_remote_url(Path(project))
-    if url:
-        return "git:" + _digest(normalize_remote(url))
-    base = _basename(project)
-    return "dir:" + _digest(base) if base else None
+    if is_legacy_project_key(project):
+        return None
+    source = project_source(project)
+    if source is None:
+        return None
+    return key_for_source(source, salt if salt is not None else telemetry_store.key_salt(create=True))
 
 
 def _key_cache_path() -> Path:
     return telemetry_store.telemetry_dir() / "project_keys.json"
 
 
+def _is_source(value: object) -> bool:
+    return isinstance(value, str) and value.startswith(("git:", "dir:")) and len(value) > 4
+
+
 class ProjectKeys:
     """Path -> key lookups, cached on disk, plus a key -> local label map.
+
+    The cache holds each path's *source* (``git:<host/owner/repo>``), not its
+    key, so a project still re-keys after its checkout is deleted and the
+    salt changes. It is local, like the store, and is never exported. A
+    cache from before the salt (``{"keys": ...}``) is ignored.
 
     Labels (the directory basename) are for this machine's own reports
     only; they are never written into an export.
     """
 
-    def __init__(self, cache: dict[str, str] | None = None) -> None:
+    def __init__(self, cache: dict[str, str] | None = None, salt: bytes | None = None) -> None:
         self._cache: dict[str, str] = dict(cache or {})
+        self._salt = salt
         self._dirty = False
-        self.labels: dict[str, str] = {}
-        for path, key in self._cache.items():
-            self.labels.setdefault(key, _basename(path))
+        self._labels: dict[str, str] | None = None
+
+    @property
+    def labels(self) -> dict[str, str]:
+        """Key -> basename for every cached project, built on first use so
+        that loading the cache never creates (or trips over) the salt.
+        `baseline --from` needs these for keys read back from an export."""
+        if self._labels is None:
+            self._labels = {}
+            salt = self._salt if self._salt is not None else telemetry_store.key_salt(create=False)
+            if salt is not None:
+                for path, source in self._cache.items():
+                    self._labels.setdefault(key_for_source(source, salt), _basename(path))
+        return self._labels
+
+    def _get_salt(self) -> bytes:
+        if self._salt is None:
+            self._salt = telemetry_store.key_salt(create=True)
+        return self._salt
 
     @classmethod
     def load(cls) -> ProjectKeys:
@@ -208,34 +275,47 @@ class ProjectKeys:
             data = json.loads(_key_cache_path().read_text(encoding="utf-8"))
         except (OSError, ValueError):
             data = {}
-        keys = data.get("keys") if isinstance(data, dict) else None
-        if not isinstance(keys, dict):
-            keys = {}
-        return cls({p: k for p, k in keys.items() if isinstance(p, str) and is_project_key(k)})
+        sources = data.get("sources") if isinstance(data, dict) else None
+        if not isinstance(sources, dict):
+            sources = {}
+        return cls({p: s for p, s in sources.items() if isinstance(p, str) and _is_source(s)})
 
     def key(self, project: str | None) -> str | None:
         if not project or not isinstance(project, str):
             return None
         if is_project_key(project):
             return project
-        key = self._cache.get(project)
-        if key is None:
-            key = compute_project_key(project)
-            if key is None:
+        if is_legacy_project_key(project):
+            return None
+        source = self._cache.get(project)
+        if source is None:
+            source = project_source(project)
+            if source is None:
                 return None
-            self._cache[project] = key
+            self._cache[project] = source
             self._dirty = True
+        key = key_for_source(source, self._get_salt())
         self.labels.setdefault(key, _basename(project))
         return key
 
     def save(self) -> None:
-        if not self._dirty:
+        # A cache in the unsalted format is rewritten even when nothing new
+        # was looked up, so its plain hashes do not linger on disk.
+        if not self._dirty and not _legacy_cache_on_disk():
             return
         path = _key_cache_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         with atomicwrite.atomic_sibling(path) as tmp:
-            tmp.write_text(json.dumps({"keys": self._cache}, indent=1, sort_keys=True), encoding="utf-8")
+            tmp.write_text(json.dumps({"sources": self._cache}, indent=1, sort_keys=True), encoding="utf-8")
         self._dirty = False
+
+
+def _legacy_cache_on_disk() -> bool:
+    try:
+        data = json.loads(_key_cache_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and "keys" in data
 
 
 # --- export -------------------------------------------------------------------
