@@ -192,7 +192,7 @@ def test_stale_graph_starts_a_background_refresh(
     message = graph_check.check(tmp_path)
     assert message is not None
     assert "started in the background" in message
-    assert "no hosted model is called and no API key is passed on" in message
+    assert "credential-named variables are not passed on" in message
     assert ("d" * 12) in message and head[:12] in message
     assert spawned == [tmp_path]
 
@@ -361,6 +361,7 @@ def switch_off(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(memory_store, "is_enrolled", boom)
     monkeypatch.setattr(memory_store, "git_common_dir", boom)
+    monkeypatch.setattr(graph_auto, "checkout_kind", boom)
     monkeypatch.setattr(graph_auto, "request_refresh", boom)
 
 
@@ -544,6 +545,7 @@ def test_a_worktree_of_an_unenrolled_primary_gets_the_manual_report_and_no_build
     worktree = _fake_linked_worktree(primary, tmp_path / "wt")
     message = graph_check.check(worktree)
     assert message is not None and "No code graph found" in message
+    assert message == _main_manual_missing(worktree)  # no automatic-build command is offered for a worktree
     assert graph_check.check(worktree, user_scope=True) is None
     assert spawned == []
 
