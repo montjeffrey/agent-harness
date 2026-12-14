@@ -145,7 +145,7 @@ def test_a_new_salt_comes_from_the_secrets_module(monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setattr(telemetry_store.secrets, "token_bytes", fake_token_bytes)
     assert telemetry_store.key_salt() == bytes(range(1, 33))
-    assert calls == [32]
+    assert 32 in calls  # the salt itself; the scratch file name also draws a few bytes
 
 
 def test_salt_is_random_32_bytes_made_once_and_kept_private() -> None:

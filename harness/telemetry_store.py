@@ -176,6 +176,146 @@ def set_export_target(path: str | os.PathLike | None) -> dict:
     return data
 
 
+KEY_SALT_BYTES = 32
+
+
+def key_salt_path() -> Path:
+    """The secret that keys exported project names (see `telemetry_export`).
+
+    It sits beside `machine_path()`, outside the telemetry folder and never
+    inside an export: anyone who can read the synced export folder must not
+    hold it, or they could test guessed project names against the keys.
+    """
+    return Path.home() / ".agent-harness" / "project-key-salt"
+
+
+class KeySaltError(Exception):
+    """The salt file exists but cannot be used. It is never silently replaced:
+    a new salt would stop this machine's keys matching the others'."""
+
+
+def parse_key_salt(text: str) -> bytes:
+    """`text` as a salt: exactly 64 hex characters, a BOM and blanks allowed.
+
+    Raises ValueError on anything else. The message never quotes `text`.
+    """
+    text = (text or "").lstrip("﻿").strip()
+    try:
+        salt = bytes.fromhex(text)
+    except ValueError:
+        raise ValueError("the salt must be hex") from None
+    if len(salt) != KEY_SALT_BYTES:
+        raise ValueError(f"the salt must be {KEY_SALT_BYTES * 2} hex characters ({KEY_SALT_BYTES} bytes)")
+    if len(set(salt)) == 1:
+        raise ValueError("the salt must be random, not one repeated byte")
+    return salt
+
+
+def _read_key_salt(path: Path) -> bytes | None:
+    """The salt in `path`; None only when the file does not exist.
+
+    A file that is locked, not UTF-8 (PowerShell 5.1 writes UTF-16 with
+    `>`), empty, truncated or not hex raises KeySaltError instead, so a
+    transient or fixable problem never leads to a new salt being written
+    over it. Error text never quotes the file's content.
+    """
+    fix = f"fix or replace {path} with `agent-harness-telemetry machine --set-salt` and the salt from another machine"
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise KeySaltError(f"cannot read the project-key salt ({exc}); {fix}") from None
+    try:
+        return parse_key_salt(raw.decode("utf-8"))
+    except UnicodeDecodeError:
+        raise KeySaltError(f"the project-key salt file is not UTF-8 text; {fix}") from None
+    except ValueError as exc:
+        raise KeySaltError(f"the project-key salt file is unusable ({exc}); {fix}") from None
+
+
+def _salt_bytes(salt: bytes) -> bytes:
+    return (salt.hex() + "\n").encode("ascii")
+
+
+def _write_private(path: Path, data: bytes) -> None:
+    # Created owner-only before the secret is written into it; on Windows
+    # the profile folder's ACL already keeps it to this user.
+    path.touch(mode=0o600)
+    if os.name != "nt":
+        os.chmod(path, 0o600)
+    path.write_bytes(data)
+
+
+def _write_key_salt(salt: bytes) -> None:
+    """Replace the salt file (an explicit `set_key_salt`)."""
+    path = key_salt_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with atomicwrite.atomic_sibling(path) as tmp:
+        _write_private(tmp, _salt_bytes(salt))
+
+
+def _create_key_salt(salt: bytes) -> None:
+    """Write the first salt only if no other process has made one meanwhile.
+
+    The file is written in full beside the target, then hard-linked into
+    place, which fails if the target exists: there is no moment where a
+    half-written salt is visible, and the first writer always wins.
+    """
+    path = key_salt_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}-{secrets.token_hex(8)}.tmp")
+    try:
+        _write_private(tmp, _salt_bytes(salt))
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            pass
+        except OSError:
+            # No hard links on this filesystem: fall back to an exclusive
+            # create, which still never overwrites another writer's salt.
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+            except FileExistsError:
+                return
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(_salt_bytes(salt))
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def key_salt(create: bool = True) -> bytes | None:
+    """This user's project-key salt: 32 random bytes, made once and kept.
+
+    Every machine whose exports should group together needs the same salt;
+    copy it with `machine --show-salt` and `machine --set-salt`. Only a
+    missing file is created (when `create` is True); an unusable one raises
+    KeySaltError.
+    """
+    path = key_salt_path()
+    salt = _read_key_salt(path)
+    if salt is not None or not create:
+        return salt
+    _create_key_salt(secrets.token_bytes(KEY_SALT_BYTES))
+    salt = _read_key_salt(path)  # whichever writer won
+    if salt is None:
+        raise KeySaltError(f"could not create the project-key salt at {path}")
+    return salt
+
+
+def set_key_salt(value: str) -> bytes:
+    """Replace the salt with `value`, exactly 64 hex characters.
+
+    Raises ValueError on anything else and leaves the current salt alone.
+    """
+    salt = parse_key_salt(value)
+    _write_key_salt(salt)
+    return salt
+
+
 def _month_shard_path(now: datetime) -> Path:
     return telemetry_dir() / f"events-{now.strftime('%Y%m')}.jsonl"
 
