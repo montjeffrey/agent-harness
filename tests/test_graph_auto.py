@@ -8,13 +8,15 @@ injected.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
-from harness import graph_auto, graph_location, graph_refresh
+from harness import graph_auto, graph_location, graph_refresh, procinfo
 from harness.graph_auto import Decision
 
 NOW = 1_800_000_000.0
@@ -59,12 +61,25 @@ def _graph(root: Path, built: str | None) -> Path:
     return path
 
 
-def _write_lock(root: Path, *, started_at: float, pid: int = 4242, head: str = "h") -> Path:
+def _write_lock(
+    root: Path, *, started_at: float, pid: int = 4242, head: str = "h",
+    create_time: float | None = None,
+) -> Path:
     out = root / "graphify-out"
     out.mkdir(parents=True, exist_ok=True)
     path = out / graph_auto.LOCK_NAME
-    path.write_text(json.dumps({"pid": pid, "started_at": started_at, "head": head}), encoding="utf-8")
+    payload: dict = {"pid": pid, "started_at": started_at, "head": head}
+    if create_time is not None:
+        payload["create_time"] = create_time
+    path.write_text(json.dumps(payload), encoding="utf-8")
     return path
+
+
+def _own_identity() -> procinfo.ProcessIdentity:
+    identity = procinfo.process_identity(os.getpid())
+    if identity is None:
+        pytest.skip("this platform has no process identity probe")
+    return identity
 
 
 def _write_state(root: Path, **fields: object) -> Path:
@@ -178,11 +193,10 @@ def test_current_graph_is_not_needed(tmp_path: Path) -> None:
     assert calls == []
 
 
-def test_live_lock_means_running_and_no_spawn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_live_lock_means_running_and_no_spawn(tmp_path: Path) -> None:
     _repo(tmp_path)
     _graph(tmp_path, STALE_BUILT)
-    _write_lock(tmp_path, started_at=NOW - 10)
-    monkeypatch.setattr(graph_auto, "_pid_alive", lambda pid: True)
+    _write_lock(tmp_path, started_at=NOW - 10)  # no identity fields: age decides
     calls: list[Path] = []
     outcome = _request(tmp_path, calls)
     assert outcome.decision is Decision.RUNNING
@@ -190,22 +204,50 @@ def test_live_lock_means_running_and_no_spawn(tmp_path: Path, monkeypatch: pytes
     assert calls == []
 
 
-def test_lock_older_than_the_stale_limit_is_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_lock_older_than_the_stale_limit_is_ignored(tmp_path: Path) -> None:
     _repo(tmp_path)
     _graph(tmp_path, STALE_BUILT)
     _write_lock(tmp_path, started_at=NOW - graph_auto.LOCK_STALE_SECONDS - 1)
-    monkeypatch.setattr(graph_auto, "_pid_alive", lambda pid: True)
     calls: list[Path] = []
     assert _request(tmp_path, calls).decision is Decision.STARTED
     assert calls == [tmp_path]
 
 
-def test_lock_whose_process_is_gone_is_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+# --- lock identity (real process probes, nothing mocked away) ----------------------
+
+
+def test_lock_naming_this_process_is_live(tmp_path: Path) -> None:
+    identity = _own_identity()
     _repo(tmp_path)
     _graph(tmp_path, STALE_BUILT)
-    _write_lock(tmp_path, started_at=NOW - 10)
-    monkeypatch.setattr(graph_auto, "_pid_alive", lambda pid: False)
+    _write_lock(tmp_path, started_at=NOW - 10, pid=identity.pid, create_time=identity.create_time)
     calls: list[Path] = []
+    assert _request(tmp_path, calls).decision is Decision.RUNNING
+    assert calls == []
+
+
+def test_lock_with_a_reused_pid_is_stale(tmp_path: Path) -> None:
+    identity = _own_identity()
+    _repo(tmp_path)
+    _graph(tmp_path, STALE_BUILT)
+    _write_lock(tmp_path, started_at=NOW - 10, pid=identity.pid,
+                create_time=identity.create_time + 12345.0)
+    calls: list[Path] = []
+    assert _request(tmp_path, calls).decision is Decision.STARTED
+    assert calls == [tmp_path]
+
+
+def test_unknown_process_state_keeps_a_young_lock_and_drops_an_old_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo(tmp_path)
+    _graph(tmp_path, STALE_BUILT)
+    monkeypatch.setattr(graph_auto.procinfo, "process_state", lambda identity: "unknown")
+    _write_lock(tmp_path, started_at=NOW - 10, pid=7, create_time=1.0)
+    calls: list[Path] = []
+    assert _request(tmp_path, calls).decision is Decision.RUNNING
+    assert calls == []
+    _write_lock(tmp_path, started_at=NOW - graph_auto.LOCK_STALE_SECONDS - 1, pid=7, create_time=1.0)
     assert _request(tmp_path, calls).decision is Decision.STARTED
     assert calls == [tmp_path]
 
@@ -287,6 +329,153 @@ def test_missing_graph_is_not_built_into_a_visible_output_folder(tmp_path: Path)
     assert "not ignored" in outcome.detail
     assert "agent-harness-enroll" in outcome.detail
     assert calls == []
+    line = graph_auto.describe(outcome, tmp_path)
+    assert line is not None and " run " not in line  # the manual command skips this guard
+
+
+def test_stale_graph_with_a_visible_output_folder_is_refused(tmp_path: Path) -> None:
+    _repo(tmp_path, ignore_output=False)
+    _graph(tmp_path, STALE_BUILT)
+    calls: list[Path] = []
+    outcome = _request(tmp_path, calls)
+    assert outcome.decision is Decision.UNAVAILABLE
+    assert "not ignored" in outcome.detail
+    assert calls == []
+
+
+def test_invalid_graph_with_a_visible_output_folder_is_refused(tmp_path: Path) -> None:
+    _repo(tmp_path, ignore_output=False)
+    (tmp_path / "graphify-out").mkdir()
+    (tmp_path / "graphify-out" / "graph.json").write_text("{truncated", encoding="utf-8")
+    calls: list[Path] = []
+    assert _request(tmp_path, calls).decision is Decision.UNAVAILABLE
+    assert calls == []
+
+
+def test_symlinked_output_folder_is_refused(tmp_path: Path) -> None:
+    _repo(tmp_path)
+    elsewhere = tmp_path.parent / (tmp_path.name + "-elsewhere")
+    elsewhere.mkdir()
+    (elsewhere / "graph.json").write_text(
+        json.dumps({"nodes": [], "links": [], "built_at_commit": STALE_BUILT}), encoding="utf-8"
+    )
+    try:
+        (tmp_path / "graphify-out").symlink_to(elsewhere, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("this OS refuses to create symlinks here")
+    calls: list[Path] = []
+    outcome = _request(tmp_path, calls)
+    assert outcome.decision is Decision.UNAVAILABLE
+    assert "symbolic link" in outcome.detail
+    assert calls == []
+
+
+def test_symlinked_graph_file_is_refused(tmp_path: Path) -> None:
+    _repo(tmp_path)
+    out = tmp_path / "graphify-out"
+    out.mkdir()
+    target = tmp_path / "real.json"
+    target.write_text(json.dumps({"nodes": [], "links": [], "built_at_commit": STALE_BUILT}), encoding="utf-8")
+    try:
+        (out / "graph.json").symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("this OS refuses to create symlinks here")
+    calls: list[Path] = []
+    assert _request(tmp_path, calls).decision is Decision.UNAVAILABLE
+    assert calls == []
+
+
+# --- attempts are recorded before they can die; cooldown arithmetic ----------------
+
+
+def test_two_requests_in_a_row_spawn_once(tmp_path: Path) -> None:
+    _repo(tmp_path)
+    _graph(tmp_path, STALE_BUILT)
+    calls: list[Path] = []
+    assert _request(tmp_path, calls).decision is Decision.STARTED
+    second = _request(tmp_path, calls)
+    assert second.decision is Decision.RUNNING
+    assert "starting" in second.detail
+    assert calls == [tmp_path]
+
+
+def test_worker_records_its_start_before_it_runs(tmp_path: Path) -> None:
+    head = _repo(tmp_path)
+    seen: list[dict] = []
+
+    def runner(root: Path) -> None:
+        seen.append(_state(root))
+
+    assert graph_auto.run_worker(tmp_path, runner=runner, now=NOW) == 0
+    assert seen[0]["head"] == head and seen[0]["started_at"] == NOW
+    assert seen[0]["finished_at"] is None and seen[0]["ok"] is None
+
+
+def test_worker_killed_after_it_started_is_a_cooldown_then_retried(tmp_path: Path) -> None:
+    head = _repo(tmp_path)
+    _graph(tmp_path, STALE_BUILT)
+    _write_state(tmp_path, head=head, started_at=NOW - 100, finished_at=None, ok=None)
+    calls: list[Path] = []
+    outcome = _request(tmp_path, calls)
+    assert outcome.decision is Decision.COOLDOWN
+    assert "did not finish" in outcome.detail
+    assert calls == []
+
+    _write_state(tmp_path, head=head, finished_at=None, ok=None,
+                 started_at=NOW - graph_auto.RETRY_AFTER_SECONDS - 1)
+    assert _request(tmp_path, calls).decision is Decision.STARTED
+    assert calls == [tmp_path]
+
+
+def test_young_unfinished_attempt_is_starting_not_a_second_spawn(tmp_path: Path) -> None:
+    head = _repo(tmp_path)
+    _graph(tmp_path, STALE_BUILT)
+    _write_state(tmp_path, head=head, started_at=NOW - 5, finished_at=None, ok=None)
+    calls: list[Path] = []
+    outcome = _request(tmp_path, calls)
+    assert outcome.decision is Decision.RUNNING and "starting" in outcome.detail
+    assert calls == []
+
+
+def test_repository_without_commits_does_not_respawn_every_session(tmp_path: Path) -> None:
+    tmp_path.mkdir(exist_ok=True)
+    _git(tmp_path, "init", "-q")
+    exclude = tmp_path / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    exclude.write_text("graphify-out/\n", encoding="utf-8")
+    calls: list[Path] = []
+    assert _request(tmp_path, calls, allow_build=True).decision is Decision.STARTED
+    assert _request(tmp_path, calls, allow_build=True).decision is Decision.RUNNING
+    assert calls == [tmp_path]
+
+
+def test_worker_records_a_repository_without_commits_under_a_stable_key(tmp_path: Path) -> None:
+    tmp_path.mkdir(exist_ok=True)
+    _git(tmp_path, "init", "-q")
+    assert graph_auto.run_worker(tmp_path, runner=lambda root: None, now=NOW) == 0
+    assert _state(tmp_path)["head"] == "none"
+
+
+def test_a_finish_time_in_the_future_is_not_a_cooldown(tmp_path: Path) -> None:
+    head = _repo(tmp_path)
+    _graph(tmp_path, STALE_BUILT)
+    _write_state(tmp_path, head=head, ok=False, error="boom",
+                 started_at=NOW + 1000, finished_at=NOW + 1005, seconds=5)
+    calls: list[Path] = []
+    assert _request(tmp_path, calls).decision is Decision.STARTED
+    assert calls == [tmp_path]
+
+
+def test_requester_keeps_a_started_state_for_the_same_head(tmp_path: Path) -> None:
+    head = _repo(tmp_path)
+    _graph(tmp_path, STALE_BUILT)
+    # Expired cooldown: the retry spawns, and must not erase the worker's record.
+    started = NOW - graph_auto.RETRY_AFTER_SECONDS - 100
+    _write_state(tmp_path, head=head, started_at=started,
+                 finished_at=NOW - graph_auto.RETRY_AFTER_SECONDS - 90, ok=False, error="x", seconds=10)
+    calls: list[Path] = []
+    assert _request(tmp_path, calls).decision is Decision.STARTED
+    assert _state(tmp_path)["started_at"] == started
 
 
 def test_spawn_failure_degrades_to_unavailable(tmp_path: Path) -> None:
@@ -336,10 +525,9 @@ def test_worker_failure_records_a_one_line_error(tmp_path: Path, exc: BaseExcept
     assert not (tmp_path / "graphify-out" / graph_auto.LOCK_NAME).exists()
 
 
-def test_second_worker_backs_off_while_the_lock_is_live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_second_worker_backs_off_while_the_lock_is_live(tmp_path: Path) -> None:
     _repo(tmp_path)
     lock = _write_lock(tmp_path, started_at=NOW - 10)
-    monkeypatch.setattr(graph_auto, "_pid_alive", lambda pid: True)
 
     def runner(_root: Path) -> None:
         raise AssertionError("must not run while another worker holds the lock")
@@ -348,14 +536,60 @@ def test_second_worker_backs_off_while_the_lock_is_live(tmp_path: Path, monkeypa
     assert lock.exists()  # the other worker's lock is left alone
 
 
-def test_worker_takes_over_a_stale_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_worker_takes_over_a_stale_lock(tmp_path: Path) -> None:
     _repo(tmp_path)
     _write_lock(tmp_path, started_at=NOW - graph_auto.LOCK_STALE_SECONDS - 1)
-    monkeypatch.setattr(graph_auto, "_pid_alive", lambda pid: True)
     ran: list[Path] = []
     assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW) == 0
     assert ran == [tmp_path]
     assert not (tmp_path / "graphify-out" / graph_auto.LOCK_NAME).exists()
+
+
+def test_takeover_loses_when_another_worker_already_moved_the_stale_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo(tmp_path)
+    _write_lock(tmp_path, started_at=NOW - graph_auto.LOCK_STALE_SECONDS - 1)
+
+    def lost_race(src: object, dst: object) -> None:
+        raise FileNotFoundError("another worker moved it first")
+
+    monkeypatch.setattr(graph_auto.os, "replace", lost_race)
+    ran: list[Path] = []
+    assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW) == 0
+    assert ran == []
+
+
+def test_takeover_loses_when_another_worker_creates_the_lock_right_after(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both workers see a stale lock; the second moves it away and creates its
+    own before the first gets to create: the first must back off, and must not
+    delete the second's lock."""
+    _repo(tmp_path)
+    lock = _write_lock(tmp_path, started_at=NOW - graph_auto.LOCK_STALE_SECONDS - 1)
+    real_replace = os.replace
+
+    def replace_then_rival_creates(src: object, dst: object) -> None:
+        real_replace(src, dst)
+        _write_lock(tmp_path, started_at=NOW - 1, pid=999, head="rival")
+
+    monkeypatch.setattr(graph_auto.os, "replace", replace_then_rival_creates)
+    ran: list[Path] = []
+    assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW) == 0
+    assert ran == []
+    assert json.loads(lock.read_text(encoding="utf-8"))["head"] == "rival"
+
+
+def test_worker_never_deletes_a_lock_that_is_no_longer_its_own(tmp_path: Path) -> None:
+    _repo(tmp_path)
+    lock = tmp_path / "graphify-out" / graph_auto.LOCK_NAME
+
+    def runner(root: Path) -> None:
+        _write_lock(root, started_at=NOW + 5, pid=999, head="rival")
+
+    assert graph_auto.run_worker(tmp_path, runner=runner, now=NOW) == 0
+    assert json.loads(lock.read_text(encoding="utf-8"))["head"] == "rival"
 
 
 # --- the local-only graphify step -------------------------------------------------------
@@ -400,7 +634,79 @@ def test_local_refresh_runs_one_keyless_update(tmp_path: Path, monkeypatch: pyte
     assert not [name for name in env if name.endswith("_API_KEY")]
     assert kwargs["stdin"] is subprocess.DEVNULL
     assert kwargs["timeout"] == graph_auto.WORKER_TIMEOUT_SECONDS
-    assert seen["index"] == [tmp_path]
+    assert seen["index"] == []  # no semantic index exists for this graph: nothing to update
+    assert graph_auto._run_local_refresh(tmp_path) == "skipped"
+
+
+def _index_dir(root: Path) -> Path:
+    path = root / "graphify-out" / "semantic-index"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def test_existing_index_is_updated_in_a_filtered_child_with_a_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = _patch_graphify(monkeypatch)
+    _index_dir(tmp_path)
+    monkeypatch.setenv("OPENAI_API_KEY", "k2")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "t")
+
+    def fake_run(cmd, **kwargs):  # noqa: ANN001
+        seen["runs"].append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(graph_auto.subprocess, "run", fake_run)
+    assert graph_auto._run_local_refresh(tmp_path) == "updated"
+
+    assert seen["index"] == []  # never in-process
+    update, child = seen["runs"]
+    assert "graphify" in update[0:4]
+    assert child[0][0] == sys.executable and child[0][1] == "-c"
+    assert child[0][-2:] == [str(graph_auto.HARNESS_ROOT), str(tmp_path)]
+    env = child[1]["env"]
+    assert "OPENAI_API_KEY" not in env and "ANTHROPIC_AUTH_TOKEN" not in env
+    assert child[1]["stdin"] is subprocess.DEVNULL
+    assert 60 <= child[1]["timeout"] <= graph_auto.WORKER_TIMEOUT_SECONDS
+
+
+@pytest.mark.parametrize(
+    ("child_result", "expected"),
+    [(subprocess.CompletedProcess([], 1), "failed"), (subprocess.TimeoutExpired([], 60), "timeout")],
+)
+def test_index_failure_or_timeout_never_fails_the_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, child_result: object, expected: str
+) -> None:
+    _patch_graphify(monkeypatch)
+    _index_dir(tmp_path)
+
+    def fake_run(cmd, **kwargs):  # noqa: ANN001
+        if cmd[1] == "-c":
+            if isinstance(child_result, BaseException):
+                raise child_result
+            return child_result
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(graph_auto.subprocess, "run", fake_run)
+    assert graph_auto._run_local_refresh(tmp_path) == expected
+
+
+def test_worker_records_the_index_status_and_stays_ok(tmp_path: Path) -> None:
+    _repo(tmp_path)
+    assert graph_auto.run_worker(tmp_path, runner=lambda root: "failed", now=NOW) == 0
+    state = _state(tmp_path)
+    assert state["ok"] is True and state["index"] == "failed"
+    assert graph_auto.run_worker(tmp_path, runner=lambda root: None, now=NOW) == 0
+    assert _state(tmp_path)["index"] == "skipped"
+
+
+def test_worker_truncates_an_oversized_log(tmp_path: Path) -> None:
+    _repo(tmp_path)
+    log_path = tmp_path / "graphify-out" / graph_auto.LOG_NAME
+    log_path.parent.mkdir(parents=True)
+    log_path.write_bytes(b"x" * (300 * 1024))
+    assert graph_auto.run_worker(tmp_path, runner=lambda root: None, now=NOW) == 0
+    assert log_path.stat().st_size <= graph_auto.LOG_MAX_BYTES
 
 
 def test_local_refresh_names_the_distribution_when_graphify_is_missing(
@@ -436,6 +742,22 @@ def test_local_only_env_drops_model_credentials() -> None:
     assert "HARNESS_GRAPH_BACKEND" not in env
     assert not [name for name in env if name.endswith("_API_KEY")]
     assert env["GRAPHIFY_VIZ_NODE_LIMIT"] == graph_refresh.VIZ_NODE_LIMIT
+
+
+def test_local_only_env_drops_anything_that_looks_like_a_credential() -> None:
+    survivors = {
+        "PATH": "/bin", "SYSTEMROOT": "C:/Windows", "TEMP": "/tmp", "HOME": "/home/u",
+        "USERPROFILE": "C:/Users/u", "APPDATA": "C:/Users/u/AppData",
+    }
+    secrets = {
+        "ANTHROPIC_AUTH_TOKEN": "a", "AWS_SECRET_ACCESS_KEY": "b",
+        "GOOGLE_APPLICATION_CREDENTIALS": "c", "some_api_key": "d", "DB_PASSWORD": "e",
+        "PGPASSWD": "f", "harness_graph_backend": "openai",
+    }
+    env = graph_auto.local_only_env({**survivors, **secrets})
+    for name, value in survivors.items():
+        assert env[name] == value
+    assert not set(secrets) & set(env)
 
 
 # --- spawning ------------------------------------------------------------------------------
@@ -545,3 +867,40 @@ def test_main_run_and_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, c
     )
     assert graph_auto.main(["request", str(tmp_path)]) == 0
     assert "already running" in capsys.readouterr().out
+
+
+# --- one real detached spawn ---------------------------------------------------------------
+
+
+def test_real_spawn_returns_at_once_and_the_worker_records_its_failure(tmp_path: Path) -> None:
+    """The one test that starts a real detached worker. Without graphify in the
+    test interpreter the worker must record a failure naming it and release
+    its lock. Skipped when graphify IS installed: the worker would then run a
+    real graphify update."""
+    if graph_refresh.detect_graphify().available:
+        pytest.skip("graphify is installed here; the worker would run a real graphify update")
+    _repo(tmp_path)
+    _graph(tmp_path, STALE_BUILT)
+    state_path = tmp_path / "graphify-out" / graph_auto.STATE_NAME
+    lock_path = tmp_path / "graphify-out" / graph_auto.LOCK_NAME
+
+    begun = time.monotonic()
+    graph_auto._spawn_worker(tmp_path)
+    assert time.monotonic() - begun < 10
+
+    deadline = time.monotonic() + 90
+    state: dict = {}
+    while time.monotonic() < deadline:
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            state = {}
+        if state.get("ok") is False:
+            break
+        time.sleep(0.5)
+    assert state.get("ok") is False, f"worker never recorded a failure: {state}"
+    assert "graphify" in state["error"]
+
+    while lock_path.exists() and time.monotonic() < deadline:
+        time.sleep(0.2)
+    assert not lock_path.exists()
