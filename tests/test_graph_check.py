@@ -451,7 +451,34 @@ def _fake_linked_worktree(primary: Path, worktree: Path, name: str = "wt") -> Pa
     (primary / ".git" / "worktrees" / name).mkdir(parents=True, exist_ok=True)
     worktree.mkdir(parents=True, exist_ok=True)
     (worktree / ".git").write_text(f"gitdir: {primary / '.git' / 'worktrees' / name}\n", encoding="utf-8")
+    back_link = primary / ".git" / "worktrees" / name / "gitdir"
+    back_link.write_text(f"{(worktree / '.git').as_posix()}\n", encoding="utf-8")
     return worktree
+
+
+def test_a_folder_that_only_claims_to_be_a_worktree_gets_nothing_from_the_primary(
+    tmp_path: Path, primary_repo: tuple[Path, str], spawned: list[Path]
+) -> None:
+    """Without git's back-link the folder is not this repository's worktree:
+    it is not pointed at that graph and cannot cause that repository to refresh."""
+    primary, _head = primary_repo
+    _write_graph(primary, built_at="0" * 40)  # stale: a real worktree would start a refresh
+    stranger = _fake_linked_worktree(primary, tmp_path / "stranger")
+    (primary / ".git" / "worktrees" / "wt" / "gitdir").unlink()
+    message = graph_check.check(stranger)
+    assert message is not None and "No code graph found" in message and "linked worktree" not in message
+    assert spawned == []
+
+
+def test_a_primary_graph_without_a_commit_stamp_is_described_in_full_words(
+    tmp_path: Path, primary_repo: tuple[Path, str], spawned: list[Path]
+) -> None:
+    primary, _head = primary_repo
+    _write_graph(primary, built_at=None)
+    worktree = _fake_linked_worktree(primary, tmp_path / "wt")
+    message = graph_check.check(worktree)
+    assert message is not None and "built at an unknown commit;" in message
+    assert spawned == []
 
 
 @pytest.fixture

@@ -1065,6 +1065,58 @@ def _fake_linked(primary: Path, worktree: Path, gitdir: str | None = None) -> No
     admin.mkdir(parents=True, exist_ok=True)
     worktree.mkdir(parents=True, exist_ok=True)
     (worktree / ".git").write_text(f"gitdir: {gitdir or admin}\n", encoding="utf-8")
+    (admin / "gitdir").write_text(f"{(worktree / '.git').as_posix()}\n", encoding="utf-8")  # git's back-link
+
+
+def test_checkout_kind_needs_the_primary_to_list_the_worktree_back(tmp_path: Path) -> None:
+    """A `.git` file can name any repository on the machine; only git's own
+    back-link in that repository proves the folder is one of its worktrees."""
+    primary = tmp_path / "primary"
+    admin = primary / ".git" / "worktrees" / "wt"
+    admin.mkdir(parents=True)
+    stranger = tmp_path / "stranger"
+    stranger.mkdir()
+    (stranger / ".git").write_text(f"gitdir: {admin}\n", encoding="utf-8")
+    assert graph_auto.checkout_kind(stranger) == ("other", None)  # no back-link at all
+
+    (admin / "gitdir").write_text(f"{(tmp_path / 'the-real-one' / '.git').as_posix()}\n", encoding="utf-8")
+    assert graph_auto.checkout_kind(stranger) == ("other", None)  # the back-link names another folder
+
+    (admin / "gitdir").write_text(f"{(stranger / '.git').as_posix()}\n", encoding="utf-8")
+    kind, found = graph_auto.checkout_kind(stranger)
+    assert kind == "linked" and found is not None and found.resolve() == primary.resolve()
+
+
+# --- where graphify runs, where it writes, and how many cores it takes ------------------
+
+
+def test_graphify_runs_from_the_repository_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """graphify reads the commit to stamp and keeps its manifest relative to
+    the folder it runs in, so the update must run from the repository."""
+    seen = _patch_graphify(monkeypatch)
+
+    def fake_run(cmd, **kwargs):  # noqa: ANN001
+        seen["runs"].append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(graph_auto.subprocess, "run", fake_run)
+    graph_auto._run_local_refresh(tmp_path)
+    assert Path(seen["runs"][0][1]["cwd"]) == tmp_path
+
+
+def test_worker_environment_keeps_graphify_writing_where_the_graph_is_read() -> None:
+    env = graph_auto.local_only_env({"GRAPHIFY_OUT": "elsewhere", "Graphify_Out": "x", "PATH": "p"})
+    assert not [name for name in env if name.upper() == "GRAPHIFY_OUT"]
+    assert env["PATH"] == "p"
+
+
+def test_worker_environment_caps_graphify_workers_unless_the_user_chose(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A background refresh must not take every core of the machine."""
+    monkeypatch.setattr(graph_auto.os, "cpu_count", lambda: 12)
+    assert graph_auto.local_only_env({})["GRAPHIFY_MAX_WORKERS"] == "6"
+    assert graph_auto.local_only_env({"GRAPHIFY_MAX_WORKERS": "3"})["GRAPHIFY_MAX_WORKERS"] == "3"
+    monkeypatch.setattr(graph_auto.os, "cpu_count", lambda: None)
+    assert graph_auto.local_only_env({})["GRAPHIFY_MAX_WORKERS"] == "1"
 
 
 def test_checkout_kind_reads_the_dot_git_entry(tmp_path: Path) -> None:
