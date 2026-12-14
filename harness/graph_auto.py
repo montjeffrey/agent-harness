@@ -20,9 +20,10 @@ Guarantees:
   nor its graph.json is a symlink.
 * **One at a time.** A lock file in `graphify-out/` is created with
   `O_EXCL`; a lock is live while it is younger than `LOCK_STALE_SECONDS` and
-  its process still exists. A failed attempt is not repeated for the same
-  HEAD for `RETRY_AFTER_SECONDS`; a successful one is not repeated for the
-  same HEAD at all (the session is told instead).
+  its process still exists. A stale lock is replaced only under a second
+  guard file and is never moved. A failed attempt is not repeated for the
+  same HEAD for `RETRY_AFTER_SECONDS`; a successful one is not repeated for
+  the same HEAD at all (the session is told instead).
 * **Degrades to a message.** Missing graphify, a spawn failure or an output
   folder git does not ignore each become one explanatory line, never an
   exception.
@@ -43,6 +44,7 @@ Usage (the worker and a manual retry):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import logging
 import os
@@ -50,7 +52,6 @@ import re
 import subprocess
 import sys
 import time
-import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -83,6 +84,8 @@ _BUILT_RE = re.compile(r'"built_at_commit"\s*:\s*"([0-9a-fA-F]{7,64})"')
 _ERROR_MAX_CHARS = 300
 _GIT_TIMEOUT_SECONDS = 10
 _UNPARSEABLE_LOCK_GRACE_SECONDS = 30
+TAKEOVER_SUFFIX = ".takeover"
+_TAKEOVER_ABANDONED_SECONDS = 30
 
 # Runs in the detached child. The harness root goes first on sys.path so a
 # `harness` directory in the caller's working directory can never shadow it.
@@ -445,43 +448,61 @@ def _lock_payload(key: str, now: float) -> dict:
     return payload
 
 
-def _take_over(lock_path: Path, now: float) -> bool:
-    """Move a stale lock aside so only one worker can proceed to create its own.
-
-    The rename is the arbiter: of two workers that both judged the lock stale,
-    one rename succeeds and the other finds the file gone. If what was moved
-    turns out to be live (a rival took over and created a fresh lock between
-    our check and our rename) it is put back and we back off.
-    """
-    aside = lock_path.with_name(f"{lock_path.name}.stale-{os.getpid()}-{uuid.uuid4().hex}")
+def _create_lock(lock_path: Path, key: str, now: float) -> bool:
+    """Create the lock if no file is there. The exclusive create is the arbiter."""
     try:
-        os.replace(lock_path, aside)
-    except OSError:
+        fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
         return False
-    if _lock_info(aside, now) is not None:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(_lock_payload(key, now), fh)
+    return True
+
+
+def _hold_takeover(guard: Path) -> bool:
+    """Create the takeover guard exclusively.
+
+    A guard left by a worker that died is removed here, and this attempt still
+    backs off: the next one proceeds. Its age is real file time, not `now`.
+    """
+    try:
+        os.close(os.open(guard, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError:
         try:
-            os.link(aside, lock_path)
+            abandoned = time.time() - guard.stat().st_mtime >= _TAKEOVER_ABANDONED_SECONDS
         except OSError:
-            pass
-        aside.unlink(missing_ok=True)
+            return False
+        if abandoned:
+            with contextlib.suppress(OSError):
+                guard.unlink()
         return False
-    aside.unlink(missing_ok=True)
     return True
 
 
 def _acquire_lock(lock_path: Path, key: str, now: float) -> bool:
-    """Create the lock exclusively; take over a stale one once."""
-    for _attempt in range(2):
-        try:
-            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            if _lock_info(lock_path, now) is not None or not _take_over(lock_path, now):
-                return False
-            continue
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(_lock_payload(key, now), fh)
+    """Create the lock exclusively; replace a stale one under a takeover guard.
+
+    A stale lock is deleted only by the worker holding the guard file, and only
+    after reading the lock again while holding it. The lock is never moved, so
+    one that a rival made live in the meantime is never taken away, whatever
+    the filesystem supports. Whoever loses any step backs off; the worker that
+    holds the live lock is the one that runs.
+    """
+    if _create_lock(lock_path, key, now):
         return True
-    return False
+    if _lock_info(lock_path, now) is not None:
+        return False
+    guard = lock_path.with_name(lock_path.name + TAKEOVER_SUFFIX)
+    if not _hold_takeover(guard):
+        return False
+    try:
+        if _lock_info(lock_path, now) is not None:
+            return False
+        lock_path.unlink(missing_ok=True)
+        return _create_lock(lock_path, key, now)
+    finally:
+        with contextlib.suppress(OSError):
+            guard.unlink()
 
 
 def _release_lock(lock_path: Path, started: float) -> None:

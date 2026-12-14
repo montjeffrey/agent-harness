@@ -299,10 +299,12 @@ That pass is AST-only: no model is called, and variables whose names look like
 credentials (key, token, secret, password) are removed from the worker's
 environment, even when a backend is configured. Community names from an
 earlier model-backed `label` pass may revert to placeholders until the next
-manual refresh. The semantic index is updated only when one already exists.
-Only one refresh runs at a time (a lock in `graphify-out/`). After a refresh
-that failed, or that succeeded but left the graph behind, the session is told
-and nothing retries for that commit until an hour passes or you run
+manual refresh. The semantic index is updated only when one already exists
+(if its embedding model is no longer cached, that update may download it
+again). Only one refresh runs at a time (a lock in `graphify-out/`). After a
+refresh that failed or did not finish, the session is told and nothing retries
+for that commit for an hour. After one that succeeded but left the graph
+behind, nothing retries for that commit at all. In both cases you can run
 `python harness/graph_auto.py run <repo-root>` by hand. The log and state are
 `graphify-out/.auto-refresh.log` and `graphify-out/.auto-refresh.json`. Set
 `AGENT_HARNESS_GRAPH_AUTO=0` to turn it off; the hook then only reports the

@@ -56,14 +56,34 @@ def _eligibility(root: Path) -> tuple[bool, bool]:
     a linked worktree whose primary checkout is enrolled -- the worktree then
     gets its own graph so answers match the code edited there.
     """
-    common = memory_store.git_common_dir(root)
-    primary = common.parent if common is not None and common.name == ".git" else None
-    linked = primary is not None and primary.resolve() != root.resolve()
+    primary = _primary_checkout(root)
+    linked = primary is not None
     if memory_store.is_enrolled(root):
         return True, linked
-    if linked and primary is not None and memory_store.is_enrolled(primary):
+    if primary is not None and memory_store.is_enrolled(primary):
         return True, True
     return False, linked
+
+
+def _primary_checkout(root: Path) -> Path | None:
+    """The primary checkout when `root` is a linked worktree, else None (one git call)."""
+    common = memory_store.git_common_dir(root)
+    primary = common.parent if common is not None and common.name == ".git" else None
+    if primary is None or primary.resolve() == root.resolve():
+        return None
+    return primary
+
+
+def _may_refresh(root: Path) -> bool:
+    """`_eligibility(root)[0]`, asking git only when the registry does not settle it.
+
+    Session start runs this for every repository that has a graph, so an
+    enrolled repository answers from the registry alone.
+    """
+    if memory_store.is_enrolled(root):
+        return True
+    primary = _primary_checkout(root)
+    return primary is not None and memory_store.is_enrolled(primary)
 
 
 def _missing_graph(cwd: Path, user_scope: bool) -> str | None:
@@ -110,7 +130,7 @@ def check(cwd: Path, *, user_scope: bool = False) -> str | None:
     repo_root = graph_path.parent.parent
     repo_root_q = _quote_for_display(str(repo_root))
 
-    if _eligibility(repo_root)[0]:
+    if _may_refresh(repo_root):
         outcome = graph_auto.request_refresh(repo_root)
         if outcome.decision in _REPORTED:
             return graph_auto.describe(outcome, repo_root)
