@@ -287,28 +287,52 @@ python harness/graph_refresh.py <repo-root>          # fast: AST update + commun
 python harness/graph_refresh.py <repo-root> --full   # full LLM re-documentation
 ```
 
-**Automatic refresh.** The SessionStart graph check refreshes the graph by
-itself, but only in repositories enrolled on this machine and their linked git
-worktrees (a worktree gets its own graph), and only when `graphify-out/` is
-git-ignored and not a symbolic link. Elsewhere it just reports the manual
-command, because a cloned repository cannot grant itself that consent. It
-triggers when the graph was built at a different commit than HEAD, is corrupt,
-or is missing; uncommitted edits neither trigger nor suppress it. It starts
-one detached background `graphify update` and tells the session in one line.
-That pass is AST-only: no model is called, and variables whose names look like
-credentials (key, token, secret, password) are removed from the worker's
-environment, even when a backend is configured. Community names from an
-earlier model-backed `label` pass may revert to placeholders until the next
-manual refresh. The semantic index is updated only when one already exists
-(if its embedding model is no longer cached, that update may download it
-again). Only one refresh runs at a time (a lock in `graphify-out/`). After a
-refresh that failed or did not finish, the session is told and nothing retries
-for that commit for an hour. After one that succeeded but left the graph
-behind, nothing retries for that commit at all. In both cases you can run
-`python harness/graph_auto.py run <repo-root>` by hand. The log and state are
-`graphify-out/.auto-refresh.log` and `graphify-out/.auto-refresh.json`. Set
-`AGENT_HARNESS_GRAPH_AUTO=0` to turn it off; the hook then only reports the
-manual command.
+**Automatic refresh (off by default).** The SessionStart graph check only
+reports a stale, corrupt or missing graph, with the manual command, until you
+switch automatic refresh on for this machine:
+
+```bash
+python harness/graph_auto.py enable     # or set AGENT_HARNESS_GRAPH_AUTO=1
+python harness/graph_auto.py status     # on or off, why, and the state folder
+python harness/graph_auto.py disable    # or set AGENT_HARNESS_GRAPH_AUTO=0
+```
+
+The environment variable wins over the switch file
+(`~/.agent-harness/graph-auto/enabled`): `0`, `off`, `false` or `no` forces it
+off, `1`, `on`, `true` or `yes` forces it on. With it off, the check does one
+environment read and one file check, no more than it did before.
+
+With it on, the graph is refreshed only in primary checkouts of repositories
+enrolled on this machine (a cloned repository cannot grant itself that
+consent), and only when `graphify-out/` is git-ignored (enrolment lists it in
+`.git/info/exclude`), holds no file git tracks, and is not a symbolic link.
+A linked git worktree never builds a graph of its own: the session is pointed
+at the primary checkout's graph, and a stale or missing one is refreshed for
+the primary. Only one refresh runs on the machine at a time; if another
+repository's refresh is running, the session is told and this repository is
+requested again at a later session start.
+
+A refresh starts when the graph was built at a different commit than HEAD, is
+corrupt, or is missing; uncommitted edits neither trigger nor suppress it. It
+starts one detached background `graphify update`, which is an AST pass that
+takes minutes on a large repository, and tells the session in one line. No
+hosted model is called and no API key is passed on: variables whose names look
+like credentials (key, token, secret, password) are removed from the worker's
+environment, even when a backend is configured. If a semantic index already
+exists, its update may load or download a local embedding model. Community
+names from an earlier model-backed `label` pass may revert to placeholders
+until the next manual refresh.
+
+After a refresh that failed or did not finish, the session is told and nothing
+retries for that commit for an hour. After one that succeeded but left the
+graph behind, the session is told once and nothing retries for that commit at
+all. A request that never produced a worker is simply made again after a
+minute. In every case you can run
+`python harness/graph_auto.py run <repo-root>` by hand. The lock, state and
+log are kept outside your repositories, in `~/.agent-harness/graph-auto/`
+(`refresh.lock`, and per repository `<project-id>/state.json` and
+`<project-id>/refresh.log`); nothing is written into `graphify-out/` except by
+graphify itself.
 
 For a new project, use the repairable one-command route instead of running
 individual graphify steps yourself:
