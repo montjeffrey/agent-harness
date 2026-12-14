@@ -157,6 +157,7 @@ def test_salt_is_random_32_bytes_made_once_and_kept_private() -> None:
     if os.name != "nt":
         assert path.stat().st_mode & 0o777 == 0o600
     path.unlink()
+    telemetry_store.key_salt_marker_path().unlink()
     assert telemetry_store.key_salt() != salt  # a fresh machine gets a fresh one
 
 
@@ -990,7 +991,7 @@ def test_a_failed_write_without_hard_links_leaves_no_invalid_salt(monkeypatch: p
     # with a rename that refuses to replace. Break whichever step is used.
     with monkeypatch.context() as patch:
         patch.setattr(telemetry_store.os, "rename" if os.name == "nt" else "fdopen", fail)
-        with pytest.raises(OSError):
+        with pytest.raises(telemetry_store.KeySaltError, match="could not write"):
             telemetry_store.key_salt()
     assert not telemetry_store.key_salt_path().exists()
     assert _scratch_files() == []

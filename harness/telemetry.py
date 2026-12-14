@@ -23,6 +23,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import subprocess
@@ -519,23 +520,28 @@ def cmd_baseline(args: argparse.Namespace) -> int:
 def cmd_machine(args: argparse.Namespace) -> int:
     salt = None
     if args.set_salt is not None:
-        # Validated before anything else changes, so a typo leaves the
-        # label and export target as they were. `-` reads stdin, which keeps
-        # the secret out of shell history and the process list; the read is
-        # bounded so a wrong pipe cannot stall on an endless stream.
+        # Validated and written before anything else changes, so a typo or a
+        # salt file that cannot be written leaves the label and export target
+        # as they were. `-` reads stdin, which keeps the secret out of shell
+        # history and the process list: at a terminal it prompts with the
+        # input hidden, and a piped read is bounded so a wrong pipe cannot
+        # stall on an endless stream.
         if args.set_salt != "-":
             print("warning: a salt given on the command line stays in shell history and the process list; "
                   "next time use `--set-salt -` and paste it on stdin", file=sys.stderr)
-        value = sys.stdin.readline(1024) if args.set_salt == "-" else args.set_salt
+            value = args.set_salt
+        elif sys.stdin.isatty():
+            value = getpass.getpass("project-key salt (input hidden): ")
+        else:
+            value = sys.stdin.readline(1024)
         try:
             salt = telemetry_store.parse_key_salt(value)
         except ValueError as exc:
             raise SystemExit(f"--set-salt: {exc}") from None
-    if args.label is not None:
-        telemetry_store.set_machine_label(args.label)
-    if salt is not None:
         telemetry_store.set_key_salt(salt.hex())
         print("project-key salt set; exports from here on use it")
+    if args.label is not None:
+        telemetry_store.set_machine_label(args.label)
     if args.export_to is not None:
         telemetry_store.set_export_target(args.export_to)
     if args.show_salt:

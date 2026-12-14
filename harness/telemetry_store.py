@@ -190,8 +190,9 @@ def key_salt_path() -> Path:
 
 
 class KeySaltError(Exception):
-    """The salt file exists but cannot be used. It is never silently replaced:
-    a new salt would stop this machine's keys matching the others'."""
+    """The salt cannot be used: its file is damaged, went missing after it was
+    made, or cannot be written. It is never silently replaced: a new salt
+    would stop this machine's keys matching the others'."""
 
 
 def key_cache_path() -> Path:
@@ -199,21 +200,61 @@ def key_cache_path() -> Path:
     return telemetry_dir() / "project_keys.json"
 
 
-def _salt_was_used_before() -> bool:
-    """Whether this machine has already keyed projects with a salt.
+def key_salt_marker_path() -> Path:
+    """An empty file written once a salt exists on this machine.
 
-    Evidence is a non-empty ``sources`` map in the key cache. A project's
-    source is cached only after the salt for its key was obtained, so a
-    populated map means a salt existed; the unsalted ``keys`` format and an
-    empty ``sources`` map (an old cache rewritten with nothing in it) do not.
-    An unreadable cache counts as no evidence.
+    It outlives the salt file, so a salt that later goes missing is known to
+    be lost rather than never made. It holds nothing secret.
+    """
+    path = key_salt_path()
+    return path.with_name(path.name + ".made")
+
+
+def _mark_salt_made() -> None:
+    marker = key_salt_marker_path()
+    try:
+        if not marker.exists():
+            marker.touch()
+    except OSError:
+        pass  # best effort: the key cache is the second line of evidence
+
+
+def _lost_salt_evidence() -> str | None:
+    """Why a missing salt counts as lost, or None when none was ever made.
+
+    Evidence is the marker file, or a non-empty ``sources`` map in the key
+    cache: a project's source is cached only after the salt for its key was
+    obtained. The unsalted ``keys`` format, an empty ``sources`` map and a
+    cache that is not JSON are not evidence. A marker or cache that cannot be
+    opened right now (locked, no permission) is treated as evidence, because
+    not being able to tell is not a first use.
     """
     try:
+        os.stat(key_salt_marker_path())
+        return "one was made or set on this machine before"
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        return f"its marker file cannot be checked ({exc})"
+    try:
         data = json.loads(key_cache_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"the key cache cannot be read right now ({exc})"
+    except ValueError:
+        return None
     sources = data.get("sources") if isinstance(data, dict) else None
-    return isinstance(sources, dict) and bool(sources)
+    if isinstance(sources, dict) and sources:
+        return "this machine has already exported keys made with one"
+    return None
+
+
+def _salt_write_failed(path: Path, exc: OSError) -> str:
+    return (
+        f"could not write the project-key salt at {path} ({exc}); make sure that path is a regular file "
+        "this user can write (remove a folder or release a lock there), then run again"
+    )
 
 
 def parse_key_salt(text: str) -> bytes:
@@ -248,6 +289,12 @@ def _read_key_salt(path: Path) -> bytes | None:
         return None
     except OSError as exc:
         raise KeySaltError(f"cannot read the project-key salt ({exc}); {fix}") from None
+    if not raw.strip():
+        raise KeySaltError(
+            f"the project-key salt file is empty (a first use may have been interrupted). If no other machine "
+            f"uses this machine's salt, delete {path} and run again; otherwise restore it with "
+            "`agent-harness-telemetry machine --set-salt -` and the salt from another machine"
+        )
     try:
         return parse_key_salt(raw.decode("utf-8"))
     except UnicodeDecodeError:
@@ -349,35 +396,51 @@ def key_salt(create: bool = True) -> bytes | None:
 
     Every machine whose exports should group together needs the same salt;
     copy it with `machine --show-salt` and `machine --set-salt`. Only a
-    missing file is created (when `create` is True); an unusable one raises
-    KeySaltError.
+    salt that never existed is created (when `create` is True). An unusable
+    file, a salt that went missing after it was made, and a failed write each
+    raise KeySaltError, for readers (`create` False) as well.
     """
     path = key_salt_path()
     salt = _read_key_salt(path)
-    if salt is not None or not create:
+    if salt is not None:
+        _mark_salt_made()
         return salt
-    if _salt_was_used_before():
-        cache = key_cache_path()
+    evidence = _lost_salt_evidence()
+    if evidence is not None:
+        salt = _read_key_salt(path)  # another process may have made it since the first read
+        if salt is not None:
+            return salt
         raise KeySaltError(
-            f"the project-key salt {path} is missing, but this machine has already exported keys made with one; "
+            f"the project-key salt {path} is missing, but {evidence}; "
             "making a new salt would silently re-key every project. Either restore the salt from another machine "
             "with `agent-harness-telemetry machine --set-salt -`, or, to accept new keys knowingly, "
-            f"delete {cache} and run again"
+            f"delete {key_salt_marker_path()} and {key_cache_path()} and run again"
         )
-    _create_key_salt(secrets.token_bytes(KEY_SALT_BYTES))
+    if not create:
+        return None
+    try:
+        _create_key_salt(secrets.token_bytes(KEY_SALT_BYTES))
+    except OSError as exc:
+        raise KeySaltError(_salt_write_failed(path, exc)) from None
     salt = _read_key_salt(path)  # whichever writer won
     if salt is None:
         raise KeySaltError(f"could not create the project-key salt at {path}")
+    _mark_salt_made()
     return salt
 
 
 def set_key_salt(value: str) -> bytes:
     """Replace the salt with `value`, exactly 64 hex characters.
 
-    Raises ValueError on anything else and leaves the current salt alone.
+    Raises ValueError on anything else and leaves the current salt alone;
+    raises KeySaltError when the file cannot be written.
     """
     salt = parse_key_salt(value)
-    _write_key_salt(salt)
+    try:
+        _write_key_salt(salt)
+    except OSError as exc:
+        raise KeySaltError(_salt_write_failed(key_salt_path(), exc)) from None
+    _mark_salt_made()
     return salt
 
 
