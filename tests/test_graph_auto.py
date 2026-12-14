@@ -568,7 +568,7 @@ def test_spawn_failure_degrades_to_unavailable(tmp_path: Path) -> None:
     _repo(tmp_path)
     _graph(tmp_path, STALE_BUILT)
 
-    def boom(_root: Path) -> None:
+    def boom(_root: Path, _key: str) -> None:
         raise OSError("cannot start")
 
     outcome = graph_auto.request_refresh(tmp_path, now=NOW, spawn=boom)
@@ -834,7 +834,7 @@ def test_index_failure_or_timeout_never_fails_the_refresh(
     _index_dir(tmp_path)
 
     def fake_run(cmd, **kwargs):  # noqa: ANN001
-        if cmd[1] == "-c":
+        if cmd[2] == "-c":
             if isinstance(child_result, BaseException):
                 raise child_result
             return child_result
