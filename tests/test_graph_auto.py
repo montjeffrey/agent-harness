@@ -1368,7 +1368,7 @@ def test_the_request_is_on_record_before_the_worker_starts(tmp_path: Path) -> No
         seen.append(_state(root))
 
     assert graph_auto.request_refresh(tmp_path, now=NOW, spawn=spawn).decision is Decision.STARTED
-    assert seen == [{"head": head, "requested_at": NOW}]
+    assert seen == [{"head": head, "requested_at": NOW, "attempts": 1}]
 
 
 def test_a_fast_worker_record_is_never_overwritten_by_the_requester(tmp_path: Path) -> None:
