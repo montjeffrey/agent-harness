@@ -122,3 +122,30 @@ def test_all_surfaces_agree_approval_is_set_via_status_field_only() -> None:
         # prose use the ordinary word for a backtick.
         approval_text = re.sub(r"backtick\w*", "", text, flags=re.IGNORECASE)
         assert "tick" not in approval_text.lower(), f"{name} must not describe a checkbox-ticking approval step"
+
+
+def test_no_surface_presents_a_note_taking_app_as_part_of_the_flow() -> None:
+    """Blueprints are plain Markdown that any editor opens. No surface may
+    present a particular note-taking app as part of the review flow: a reader
+    who does not use it would take the blueprint gate to need a setup that
+    the harness never required."""
+
+    surfaces = {
+        "feature-blueprint.md": _blueprint_template_text(),
+        "AGENTS.harness.md": _agents_block_text(),
+        "docs/vault/README.md": _vault_readme_text(),
+        "README.md": _root_readme_text(),
+    }
+
+    for name, text in surfaces.items():
+        lowered = text.lower()
+        assert "obsidian" not in lowered, f"{name} must not name a note-taking app"
+        assert "wikilink" not in lowered, f"{name} must not promise app-only rendering"
+
+
+def test_vault_readme_says_blueprints_are_plain_markdown() -> None:
+    """The generated README is the first thing a reviewer opens in the
+    blueprint folder, so it must say what is needed to read it: nothing but
+    a Markdown editor."""
+
+    assert "plain Markdown" in _vault_readme_text()
