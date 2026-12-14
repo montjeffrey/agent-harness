@@ -463,15 +463,18 @@ def _hold_takeover(guard: Path) -> bool:
     """Create the takeover guard exclusively.
 
     A guard left by a worker that died is removed here, and this attempt still
-    backs off: the next one proceeds. Its age is real file time, not `now`.
+    backs off: the next one proceeds. Its age is real file time, not `now`. A
+    guard dated well in the future (clock set back, folder restored) counts as
+    abandoned too, so it cannot block takeovers for good.
     """
     try:
         os.close(os.open(guard, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
     except FileExistsError:
         try:
-            abandoned = time.time() - guard.stat().st_mtime >= _TAKEOVER_ABANDONED_SECONDS
+            age = time.time() - guard.stat().st_mtime
         except OSError:
             return False
+        abandoned = abs(age) >= _TAKEOVER_ABANDONED_SECONDS
         if abandoned:
             with contextlib.suppress(OSError):
                 guard.unlink()
