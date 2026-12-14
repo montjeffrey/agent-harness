@@ -552,18 +552,6 @@ def test_a_finish_time_in_the_future_is_not_a_cooldown(tmp_path: Path) -> None:
     assert calls == [tmp_path]
 
 
-def test_requester_keeps_a_started_state_for_the_same_head(tmp_path: Path) -> None:
-    head = _repo(tmp_path)
-    _graph(tmp_path, STALE_BUILT)
-    # Expired cooldown: the retry spawns, and must not erase the worker's record.
-    started = NOW - graph_auto.RETRY_AFTER_SECONDS - 100
-    _write_state(tmp_path, head=head, started_at=started,
-                 finished_at=NOW - graph_auto.RETRY_AFTER_SECONDS - 90, ok=False, error="x", seconds=10)
-    calls: list[Path] = []
-    assert _request(tmp_path, calls).decision is Decision.STARTED
-    assert _state(tmp_path)["started_at"] == started
-
-
 def test_spawn_failure_degrades_to_unavailable(tmp_path: Path) -> None:
     _repo(tmp_path)
     _graph(tmp_path, STALE_BUILT)
@@ -1133,6 +1121,205 @@ def test_a_linked_worktree_is_never_refreshed_or_built(tmp_path: Path) -> None:
     assert calls == []
 
 
+# --- lock liveness --------------------------------------------------------------------
+
+
+def test_the_hard_cap_is_four_worker_timeouts() -> None:
+    assert graph_auto.LOCK_HARD_CAP_SECONDS == 4 * graph_auto.WORKER_TIMEOUT_SECONDS
+
+
+def test_an_alive_owner_keeps_the_lock_past_the_age_limit_up_to_the_hard_cap(tmp_path: Path) -> None:
+    identity = _own_identity()
+    _repo(tmp_path)
+    _graph(tmp_path, STALE_BUILT)
+    _write_lock(tmp_path, started_at=NOW - graph_auto.LOCK_STALE_SECONDS - 100,
+                pid=identity.pid, create_time=identity.create_time)
+    calls: list[Path] = []
+    assert _request(tmp_path, calls).decision is Decision.RUNNING
+    assert calls == []
+    _write_lock(tmp_path, started_at=NOW - graph_auto.LOCK_HARD_CAP_SECONDS - 1,
+                pid=identity.pid, create_time=identity.create_time)
+    assert _request(tmp_path, calls).decision is Decision.STARTED
+    assert calls == [tmp_path]
+
+
+def test_a_gone_owner_makes_even_a_young_lock_stale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _repo(tmp_path)
+    _graph(tmp_path, STALE_BUILT)
+    monkeypatch.setattr(graph_auto.procinfo, "process_state", lambda identity: "gone")
+    _write_lock(tmp_path, started_at=NOW - 1, pid=7, create_time=1.0)
+    calls: list[Path] = []
+    assert _request(tmp_path, calls).decision is Decision.STARTED
+
+
+def test_a_lock_started_far_in_the_future_is_stale_without_identity(tmp_path: Path) -> None:
+    lock = _write_lock(tmp_path, started_at=NOW + 30)  # clock skew: still live
+    assert graph_auto._lock_info(lock, NOW) is not None
+    lock = _write_lock(tmp_path, started_at=NOW + 61)
+    assert graph_auto._lock_info(lock, NOW) is None
+
+
+def test_an_unparseable_lock_is_live_only_while_its_file_is_young(tmp_path: Path) -> None:
+    lock = _lock_path()
+    lock.parent.mkdir(parents=True)
+    lock.write_text("{half a payl", encoding="utf-8")
+    assert graph_auto._lock_info(lock, NOW) is not None
+    for offset in (-3600, 3600):  # long ago, and dated in the future
+        stamp = time.time() + offset
+        os.utime(lock, (stamp, stamp))
+        assert graph_auto._lock_info(lock, NOW) is None
+
+
+# --- the index child's status is the child's real exit status ---------------------------
+
+
+def test_the_index_child_exits_non_zero_when_the_update_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from harness import graph_index
+
+    graph = _graph(tmp_path, STALE_BUILT)
+
+    def fail(_graph: object, _index: object) -> None:
+        raise RuntimeError("index update broke")
+
+    monkeypatch.setattr(graph_index, "update_index", fail)
+    monkeypatch.setattr(sys, "argv", ["-c", str(graph_auto.HARNESS_ROOT), str(tmp_path)])
+    with pytest.raises(RuntimeError, match="index update broke"):
+        exec(compile(graph_auto._INDEX_BOOTSTRAP, "<index-child>", "exec"), {})  # noqa: S102
+    assert graph.exists()
+
+
+# --- the request is recorded before the spawn ---------------------------------------------
+
+
+def test_the_request_is_on_record_before_the_worker_starts(tmp_path: Path) -> None:
+    head = _repo(tmp_path)
+    _graph(tmp_path, STALE_BUILT)
+    seen: list[dict] = []
+
+    def spawn(root: Path, key: str) -> None:
+        seen.append(_state(root))
+
+    assert graph_auto.request_refresh(tmp_path, now=NOW, spawn=spawn).decision is Decision.STARTED
+    assert seen == [{"head": head, "requested_at": NOW}]
+
+
+def test_a_fast_worker_record_is_never_overwritten_by_the_requester(tmp_path: Path) -> None:
+    head = _repo(tmp_path)
+    _graph(tmp_path, STALE_BUILT)
+
+    def spawn(root: Path, key: str) -> None:
+        _write_state(root, head=key, started_at=NOW + 1, finished_at=None, ok=None)
+
+    assert graph_auto.request_refresh(tmp_path, now=NOW, spawn=spawn).decision is Decision.STARTED
+    assert _state(tmp_path)["started_at"] == NOW + 1 and _state(tmp_path)["head"] == head
+
+
+def test_a_failed_spawn_puts_the_previous_record_back(tmp_path: Path) -> None:
+    head = _repo(tmp_path)
+    _graph(tmp_path, STALE_BUILT)
+    finished = NOW - graph_auto.RETRY_AFTER_SECONDS - 90
+    previous = {"head": head, "started_at": finished - 10, "finished_at": finished, "ok": False, "error": "x"}
+    _write_state(tmp_path, **previous)
+
+    def spawn(root: Path, key: str) -> None:
+        raise OSError("cannot start")
+
+    assert graph_auto.request_refresh(tmp_path, now=NOW, spawn=spawn).decision is Decision.UNAVAILABLE
+    assert _state(tmp_path) == previous
+
+    (_repo_dir(tmp_path) / "state.json").unlink()
+    assert graph_auto.request_refresh(tmp_path, now=NOW, spawn=spawn).decision is Decision.UNAVAILABLE
+    assert not (_repo_dir(tmp_path) / "state.json").exists()
+
+
+def test_a_request_no_worker_ever_started_is_retried_after_the_grace_not_reported(tmp_path: Path) -> None:
+    head = _repo(tmp_path)
+    _graph(tmp_path, STALE_BUILT)
+    calls: list[Path] = []
+    _write_state(tmp_path, head=head, requested_at=NOW - 10)
+    assert _request(tmp_path, calls).decision is Decision.RUNNING
+    _write_state(tmp_path, head=head, requested_at=NOW - graph_auto.SPAWN_GRACE_SECONDS - 1)
+    assert _request(tmp_path, calls).decision is Decision.STARTED
+    assert calls == [tmp_path]
+
+
+@pytest.mark.parametrize("error", [PermissionError("denied"), OSError("disk")])
+def test_a_worker_that_cannot_handle_the_lock_backs_off_and_records_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: OSError
+) -> None:
+    def broken(*_a: object, **_k: object) -> bool:
+        raise error
+
+    monkeypatch.setattr(graph_auto, "_create_lock", broken)
+    ran: list[Path] = []
+    assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW, key="k") == 0
+    assert ran == []
+    assert not (_repo_dir(tmp_path) / "state.json").exists()
+
+
+# --- a takeover guard another worker just created is not deleted --------------------------
+
+
+def test_a_guard_replaced_after_the_staleness_check_is_not_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_lock(tmp_path, started_at=NOW - graph_auto.LOCK_STALE_SECONDS - 1)
+    guard = _takeover_guard(tmp_path)
+    guard.write_text("", encoding="utf-8")
+    long_ago = time.time() - 3600
+    os.utime(guard, (long_ago, long_ago))
+    real_stat = graph_auto._file_stat
+    calls: list[int] = []
+
+    def swapped_in_between(path: Path) -> os.stat_result | None:
+        calls.append(1)
+        result = real_stat(path)
+        if len(calls) == 1:  # the first look says abandoned; a rival then replaces the guard
+            path.unlink()
+            path.write_text("", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(graph_auto, "_file_stat", swapped_in_between)
+    ran: list[Path] = []
+    assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW, key="k") == 0
+    assert ran == [] and guard.exists()  # the rival's fresh guard survives
+
+
+# --- a refresh that changed nothing is reported once per commit ---------------------------
+
+
+def test_an_unchanged_graph_after_a_successful_refresh_is_reported_once(tmp_path: Path) -> None:
+    head = _repo(tmp_path)
+    _graph(tmp_path, STALE_BUILT)
+    _write_state(tmp_path, head=head, ok=True, error="", started_at=NOW - 500, finished_at=NOW - 400)
+    calls: list[Path] = []
+    first = _request(tmp_path, calls)
+    assert first.decision is Decision.COOLDOWN and "already ran" in first.detail
+    second = _request(tmp_path, calls)
+    assert second.decision is Decision.SETTLED
+    assert graph_auto.describe(second, tmp_path) is None
+    assert calls == []
+    # A new commit starts over: the worker's record for it carries no such mark.
+    assert _state(tmp_path)["head"] == head
+
+
+# --- wording ------------------------------------------------------------------------------
+
+
+def test_the_session_lines_do_not_overclaim(tmp_path: Path) -> None:
+    for outcome in (
+        graph_auto.Outcome(Decision.STARTED, built="a" * 40, head="b" * 40),
+        graph_auto.Outcome(Decision.STARTED),
+        graph_auto.Outcome(Decision.STARTED, "invalid"),
+    ):
+        line = graph_auto.describe(outcome, tmp_path)
+        assert line is not None
+        assert "no hosted model is called and no API key is passed on" in line
+        assert "no model call" not in line
+
+
 # --- describe ------------------------------------------------------------------------------
 
 
@@ -1143,7 +1330,7 @@ def test_describe_each_decision(tmp_path: Path) -> None:
     )
     assert started is not None and started.startswith("[agent-harness] ")
     assert built[:12] in started and head[:12] in started and "background" in started
-    assert "no model call" in started
+    assert "no hosted model is called and no API key is passed on" in started
 
     built_new = graph_auto.describe(graph_auto.Outcome(Decision.STARTED, head=head), tmp_path)
     assert built_new is not None and built_new.startswith("[agent-harness] No code graph yet")
