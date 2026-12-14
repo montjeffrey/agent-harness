@@ -24,7 +24,9 @@ other machines:
 Sources are cached in ``~/.agent-harness/telemetry/project_keys.json`` the
 first time a path is seen, so a project keeps its key after its checkout is
 deleted. Without the cache a removed clone would fall back from ``git2:`` to
-``dir2:`` and split its history in two.
+``dir2:`` and split its history in two. That does happen once, for a checkout
+deleted before the salt was introduced: the cache of that time held only the
+unsalted hash, which cannot be turned back into a source.
 
 Each export rewrites this machine's month files in full from the local store
 (the store is append-only and keeps all history), so running it twice never
@@ -254,14 +256,16 @@ class ProjectKeys:
     @property
     def labels(self) -> dict[str, str]:
         """Key -> basename for every cached project, built on first use so
-        that loading the cache never creates (or trips over) the salt.
+        that loading the cache never creates the salt. A damaged or lost salt
+        stops it (KeySaltError) rather than giving a report without names.
         `baseline --from` needs these for keys read back from an export."""
         if self._labels is None:
-            self._labels = {}
             salt = self._salt if self._salt is not None else telemetry_store.key_salt(create=False)
+            labels: dict[str, str] = {}
             if salt is not None:
                 for path, source in self._cache.items():
-                    self._labels.setdefault(key_for_source(source, salt), _basename(path))
+                    labels.setdefault(key_for_source(source, salt), _basename(path))
+            self._labels = labels
         return self._labels
 
     def _get_salt(self) -> bytes:

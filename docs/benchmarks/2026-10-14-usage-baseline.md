@@ -112,7 +112,8 @@ The current telemetry pipeline cannot produce this table, and it cannot combine 
   Keep `input_tokens` as the sum so schema-1 readers still agree.
 - **`agent-harness-telemetry export --to <dir>`.** Writes
   `<dir>/<machine>/events-YYYYMM.jsonl`, with `source` dropped and `project` replaced by
-  a stable key (the git remote URL hash, else the directory basename hash). Point `<dir>`
+  a stable key (a keyed hash of the git remote URL, else of the directory basename, under
+  a secret salt that stays on the machine). Point `<dir>`
   at a OneDrive folder and the sync client moves the data. The harness itself opens
   no socket.
 - **`agent-harness-telemetry baseline [--from <dir>] [--days N] [--by machine|project|month]`.**
@@ -156,9 +157,11 @@ agent-harness-telemetry export --to "$HOME/OneDrive/agent-harness-telemetry"
 agent-harness-telemetry baseline --from "$HOME/OneDrive/agent-harness-telemetry" --days 30 --by machine
 ```
 
-The export drops local paths. `project` becomes a hash of the git remote, or of the
-directory name when there is no remote, so the same repository has the same key on every
-machine.
+The export drops local paths. `project` becomes a keyed hash of the git remote, or of the
+directory name when there is no remote, under a secret salt that is never exported. The same
+repository has the same key only on machines that share that salt, so before comparing
+`--by project`, copy it once from the first machine to each of the others with
+`machine --show-salt` and `machine --set-salt -` (see the README's telemetry section).
 
 ### Reproduction check (2026-10-14, machine A)
 

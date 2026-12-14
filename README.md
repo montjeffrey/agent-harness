@@ -610,26 +610,46 @@ agent-harness-telemetry machine --show-salt    # on the first machine: the only 
 agent-harness-telemetry machine --set-salt -   # on each other machine; paste it, then Enter
 ```
 
-`--set-salt -` reads the salt from stdin so it stays out of shell history;
+`--set-salt -` reads the salt from stdin so it stays out of shell history: at
+a terminal it prompts with the input hidden, and it also accepts a pipe.
 `--set-salt HEX` also works but prints a warning, because the value then sits
-in shell history and the process list. A salt is exactly 64 hex characters and not one
-repeated byte. Treat it like a password and keep it out of the synced
-folder. A machine without the shared salt makes its own, and its projects
-then get keys that do not group with the other machines'. If the salt file
-is missing on first use, it is created. A salt that goes missing after keys
-were made with it (the local key cache `~/.agent-harness/telemetry/project_keys.json`
-already lists projects) is not re-created: the command stops and says to
-restore it with `--set-salt -`, or to delete that cache file if you accept new
-keys. If it is empty, damaged, unreadable or locked,
-commands stop with an error instead of making a new one (a new salt would
-silently re-key every project). Run `--set-salt` to repair it.
+in shell history and the process list. A salt is exactly 64 hex characters and
+not one repeated byte. Use the value `--show-salt` printed and do not invent
+one: a salt someone can guess protects nothing. Treat it like a password and
+keep it out of the synced folder. A machine without the shared salt makes its
+own, and its projects then get keys that do not group with the other
+machines'.
 
-Upgrading from unsalted keys: older exports carry `git:` and `dir:` keys,
-which will not match the new `git2:` and `dir2:` ones, and such keys are
-dropped (written as null) rather than copied into a new export. The next
-export on each machine rewrites every month file with salted keys. A synced
-folder's own version history may still hold the old files, so purge it if
-the unsalted keys must not remain readable.
+If the salt file is missing on first use, it is created. A salt that goes
+missing after it was made or set on this machine is not re-created: every
+command that needs it, `baseline --from` included, stops and says to restore
+it with `--set-salt -`, or which two files to delete if you accept new keys
+(the marker `~/.agent-harness/project-key-salt.made` and the key cache
+`~/.agent-harness/telemetry/project_keys.json`). If the file is empty,
+damaged, unreadable or locked, or cannot be written, commands stop with a
+one-line error instead of making a new one, because a new salt would silently
+re-key every project. Run `--set-salt -` to repair a damaged one.
+
+Upgrading from unsalted keys. Upgrade every machine that shares the folder
+together: an older version does not understand the new `git2:` and `dir2:`
+keys, and this version reads an older machine's `git:` and `dir:` keys as "no
+project". Unsalted keys are dropped (written as null) rather than copied into
+a new export, and the next export on each upgraded machine rewrites that
+machine's own month files from its local store. Three things are left to you:
+
+- **Purge the old versions.** Empty the synced folder's version history and
+  the provider's recycle bin. An old file and its rewritten copy hold the same
+  records (same session id and time), so anyone who can read both can pair
+  each new salted key with its old unsalted one, and an unsalted key can be
+  confirmed by hashing a guessed project name. Until the old versions are
+  gone, the salt does not protect projects exported before the upgrade.
+- **Delete folders no machine will rewrite.** The folder of a retired or
+  reinstalled machine, or of one not upgraded yet, keeps its unsalted keys in
+  the live folder.
+- **Expect one split.** A project whose checkout was deleted before the
+  upgrade loses its remote-based key, because the old cache held only the
+  hash. It is exported under its directory name from then on, so it can show
+  as a separate project from the same repository on another machine.
 
 To keep that folder current without running `export` by hand, set it once
 per machine:
