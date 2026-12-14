@@ -660,7 +660,7 @@ python harness/telemetry.py tail [-n N] [--agent AGENT] [--project P]
 python harness/telemetry.py aggregate [--by agent|project] [--since ISO8601]
 python harness/telemetry.py export --to DIR
 python harness/telemetry.py baseline [--from DIR] [--days N] [--min-turns 3] [--by machine|project|month] [--json OUT]
-python harness/telemetry.py machine [--label TEXT] [--export-to DIR]
+python harness/telemetry.py machine [--label TEXT] [--export-to DIR] [--show-salt] [--set-salt HEX|-]
 ```
 
 `baseline` rolls usage up per session and reports the efficiency KPIs
@@ -670,8 +670,34 @@ retrieval-to-remember ratio, first-turn context, cache-hit ratio). See
 they mean and the targets. To compare machines, point `export --to` at the
 same synced folder (OneDrive, Dropbox) on each one, then run
 `baseline --from` on that folder. The export drops local file paths and
-replaces each project path with a hash of its git remote (or of its
-directory name), so the same repository has the same key everywhere.
+replaces each project path with a keyed hash (HMAC-SHA256) of its git remote
+(or of its directory name). The key is a secret salt of 32 random bytes in
+`~/.agent-harness/project-key-salt`, made on first use (owner-only on POSIX)
+and never written into an export, so someone who can read the synced folder
+cannot confirm a guessed project name by hashing it. For the same repository
+to get the same key on every machine, copy the salt once from your first
+machine to each of the others:
+
+```bash
+agent-harness-telemetry machine --show-salt    # on the first machine: the only command that prints it
+agent-harness-telemetry machine --set-salt -   # on each other machine; paste it, then Enter
+```
+
+`--set-salt -` reads the salt from stdin so it stays out of shell history;
+`--set-salt HEX` also works. A salt is exactly 64 hex characters and not one
+repeated byte. Treat it like a password and keep it out of the synced
+folder. A machine without the shared salt makes its own, and its projects
+then get keys that do not group with the other machines'. If the salt file
+is missing, it is created; if it is empty, damaged, unreadable or locked,
+commands stop with an error instead of making a new one (a new salt would
+silently re-key every project). Run `--set-salt` to repair it.
+
+Upgrading from unsalted keys: older exports carry `git:` and `dir:` keys,
+which will not match the new `git2:` and `dir2:` ones, and such keys are
+dropped (written as null) rather than copied into a new export. The next
+export on each machine rewrites every month file with salted keys. A synced
+folder's own version history may still hold the old files, so purge it if
+the unsalted keys must not remain readable.
 
 To keep that folder current without running `export` by hand, set it once
 per machine:
