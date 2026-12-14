@@ -99,6 +99,7 @@ def test_an_enrolled_repo_with_a_current_graph_is_not_asked_for_its_git_common_d
     """Session start is a hot path: enrollment answers the consent question on
     its own, so the worktree lookup (one more git process) is skipped."""
     head = "ab12cd34" + "0" * 32
+    (tmp_path / ".git").mkdir()
     _write_graph(tmp_path, built_at=head)
     enrolled.add(tmp_path.resolve())
     monkeypatch.setattr(graph_location, "git_head", lambda _root: head)
@@ -296,33 +297,6 @@ def test_missing_graph_in_an_enrolled_repo_starts_a_build(
     assert spawned == [tmp_path]
 
 
-def test_linked_worktree_of_an_enrolled_repo_gets_its_own_graph(
-    tmp_path: Path, spawned: list[Path], enrolled: set[Path]
-) -> None:
-    primary = tmp_path / "primary"
-    _repo(primary)
-    enrolled.add(primary.resolve())
-    _write_graph(primary, built_at=_git(primary, "rev-parse", "HEAD"))
-    worktree = tmp_path / "wt"
-    _git(primary, "worktree", "add", "-q", str(worktree), "-b", "side")
-    message = graph_check.check(worktree)
-    assert message is not None
-    assert "worktree" in message and "background" in message
-    assert spawned == [worktree]
-
-
-def test_worktree_of_an_unenrolled_repo_is_not_built_just_because_the_primary_has_a_graph(
-    tmp_path: Path, spawned: list[Path]
-) -> None:
-    primary = tmp_path / "primary"
-    _repo(primary)
-    _write_graph(primary, built_at=_git(primary, "rev-parse", "HEAD"))
-    worktree = tmp_path / "wt"
-    _git(primary, "worktree", "add", "-q", str(worktree), "-b", "side")
-    graph_check.check(worktree)
-    assert spawned == []
-
-
 def test_stale_graph_in_an_unenrolled_repo_gets_the_manual_message_and_no_spawn(
     tmp_path: Path, spawned: list[Path]
 ) -> None:
@@ -467,6 +441,127 @@ def test_main_passes_user_scope_through(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
     assert graph_check.main([]) == 0
     assert seen == [True, False]
+
+
+# --- linked worktrees never build; they use the primary checkout's graph ---------------
+
+
+def _fake_linked_worktree(primary: Path, worktree: Path, name: str = "wt") -> Path:
+    """A worktree folder shaped like `git worktree add` made it, without running git."""
+    (primary / ".git" / "worktrees" / name).mkdir(parents=True, exist_ok=True)
+    worktree.mkdir(parents=True, exist_ok=True)
+    (worktree / ".git").write_text(f"gitdir: {primary / '.git' / 'worktrees' / name}\n", encoding="utf-8")
+    return worktree
+
+
+@pytest.fixture
+def primary_repo(tmp_path: Path, enrolled: set[Path]) -> tuple[Path, str]:
+    primary = tmp_path / "primary"
+    head = _repo(primary)
+    enrolled.add(primary.resolve())
+    return primary, head
+
+
+@pytest.mark.parametrize("nested", [True, False], ids=["inside-the-primary-tree", "beside-it"])
+def test_a_worktree_is_pointed_at_the_primary_graph_and_builds_nothing(
+    tmp_path: Path, primary_repo: tuple[Path, str], spawned: list[Path], nested: bool
+) -> None:
+    primary, head = primary_repo
+    graph = _write_graph(primary, built_at=head)
+    worktree = _fake_linked_worktree(primary, primary / "wt" if nested else tmp_path / "wt")
+    message = graph_check.check(worktree)
+    assert message is not None and message.count("\n") == 0
+    assert "linked worktree" in message and "no code graph is built per worktree" in message
+    assert str(graph) in message and head[:12] in message
+    assert "graph_query.py --graph" in message
+    assert spawned == []
+
+
+def test_a_worktree_session_is_quiet_in_user_scope_when_the_primary_graph_is_current(
+    tmp_path: Path, primary_repo: tuple[Path, str], spawned: list[Path]
+) -> None:
+    primary, head = primary_repo
+    _write_graph(primary, built_at=head)
+    worktree = _fake_linked_worktree(primary, tmp_path / "wt")
+    assert graph_check.check(worktree, user_scope=True) is None
+    assert spawned == []
+
+
+def test_a_stale_primary_graph_is_refreshed_for_the_primary_not_the_worktree(
+    tmp_path: Path, primary_repo: tuple[Path, str], spawned: list[Path]
+) -> None:
+    primary, _head = primary_repo
+    _write_graph(primary, built_at="d" * 40)
+    worktree = _fake_linked_worktree(primary, tmp_path / "wt")
+    message = graph_check.check(worktree, user_scope=True)
+    assert message is not None and "linked worktree" in message and "started in the background" in message
+    assert spawned == [primary]
+
+
+def test_a_missing_primary_graph_is_built_for_the_primary_only(
+    tmp_path: Path, primary_repo: tuple[Path, str], spawned: list[Path]
+) -> None:
+    primary, _head = primary_repo
+    worktree = _fake_linked_worktree(primary, tmp_path / "wt")
+    message = graph_check.check(worktree)
+    assert message is not None and "linked worktree" in message and "background" in message
+    assert spawned == [primary]
+
+
+def test_a_worktree_of_an_unenrolled_primary_gets_the_manual_report_and_no_build(
+    tmp_path: Path, spawned: list[Path]
+) -> None:
+    primary = tmp_path / "primary"
+    head = _repo(primary)
+    _write_graph(primary, built_at=head)
+    worktree = _fake_linked_worktree(primary, tmp_path / "wt")
+    message = graph_check.check(worktree)
+    assert message is not None and "No code graph found" in message
+    assert graph_check.check(worktree, user_scope=True) is None
+    assert spawned == []
+
+
+def test_a_gitfile_that_is_not_a_worktree_never_builds(
+    tmp_path: Path, enrolled: set[Path], spawned: list[Path]
+) -> None:
+    """A submodule's `.git` file points into `.git/modules/`; it is not a worktree of anything."""
+    outer = tmp_path / "outer"
+    _repo(outer)
+    enrolled.add(outer.resolve())
+    (outer / ".git" / "modules" / "sub").mkdir(parents=True)
+    sub = outer / "sub"
+    sub.mkdir()
+    (sub / ".git").write_text("gitdir: ../.git/modules/sub\n", encoding="utf-8")
+    enrolled.add(sub.resolve())
+    message = graph_check.check(sub)
+    assert message is not None and "No code graph found" in message
+    assert spawned == []
+
+
+def test_a_worktree_with_its_own_hand_built_graph_is_never_refreshed(
+    tmp_path: Path, primary_repo: tuple[Path, str], spawned: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    primary, _head = primary_repo
+    _write_graph(primary, built_at="d" * 40)
+    worktree = _fake_linked_worktree(primary, tmp_path / "wt")
+    _write_graph(worktree, built_at="e" * 40)
+    monkeypatch.setattr(graph_location, "git_head", lambda _root: "f" * 40)
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: False)
+    message = graph_check.check(worktree)
+    assert message is not None and "STALE" in message and "graph_refresh.py" in message
+    assert spawned == []
+
+
+def test_a_real_linked_worktree_uses_the_primary_graph(
+    tmp_path: Path, primary_repo: tuple[Path, str], spawned: list[Path]
+) -> None:
+    primary, head = primary_repo
+    graph = _write_graph(primary, built_at=head)
+    worktree = tmp_path / "wt"
+    _git(primary, "worktree", "add", "-q", str(worktree), "-b", "side")
+    message = graph_check.check(worktree)
+    assert message is not None and str(graph) in message and "linked worktree" in message
+    assert spawned == []
 
 
 # --- the hook entry point never fails ------------------------------------------------
