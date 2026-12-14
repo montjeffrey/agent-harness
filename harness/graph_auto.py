@@ -281,8 +281,15 @@ def checkout_kind(root: Path) -> tuple[str, Path | None]:
 
 
 def _local_path(value: str) -> bool:
-    """False for an empty value, one with a NUL byte, or a network (UNC) path: never looked up."""
-    return bool(value) and "\x00" not in value and not value.startswith(("\\\\", "//"))
+    """False for an empty value, one with a NUL byte, or a network (UNC) path: never looked up.
+
+    Windows reads any two leading separators as a network path, in every mix
+    of `\\` and `/`; that also covers the `\\\\?\\` long-path prefix, which git
+    does not write.
+    """
+    if not value or "\x00" in value:
+        return False
+    return not (len(value) >= 2 and value[0] in "\\/" and value[1] in "\\/")
 
 
 def _worktree_primary(root: Path, gitfile_text: str) -> Path | None:
@@ -599,6 +606,7 @@ def local_only_env(environ: Mapping[str, str]) -> dict[str, str]:
     a blunt filter on purpose, because the worker needs none of them and a
     missed one would hand a secret to code this module does not control. It
     works on names only, so a secret under an unrelated name still passes.
+    PYTHONPATH keeps only its absolute entries.
     graphify's output-folder override is dropped too, and unless the user set
     a worker count, graphify gets half the cores: a background refresh must
     not take the whole machine.
@@ -608,6 +616,14 @@ def local_only_env(environ: Mapping[str, str]) -> dict[str, str]:
         if name.upper() not in _DROPPED_NAMES and not _SECRET_NAME_RE.search(name)
     }
     env["GRAPHIFY_VIZ_NODE_LIMIT"] = graph_refresh.VIZ_NODE_LIMIT
+    for name in [name for name in env if name.upper() == "PYTHONPATH"]:
+        # graphify runs from the repository root: a relative or empty entry
+        # there would import the repository's files ahead of the standard library.
+        entries = [entry for entry in env[name].split(os.pathsep) if entry and os.path.isabs(entry)]
+        if entries:
+            env[name] = os.pathsep.join(entries)
+        else:
+            del env[name]
     if not any(name.upper() == WORKERS_ENV for name in env):
         env[WORKERS_ENV] = str(max(1, (os.cpu_count() or 2) // 2))
     return env
