@@ -159,8 +159,11 @@ def test_dirty_takes_precedence_over_fresh_commit_match(tmp_path: Path, monkeypa
 # --- automatic background refresh -------------------------------------------------
 
 
-def test_stale_graph_starts_a_background_refresh(tmp_path: Path, spawned: list[Path]) -> None:
+def test_stale_graph_starts_a_background_refresh(
+    tmp_path: Path, spawned: list[Path], enrolled: set[Path]
+) -> None:
     head = _repo(tmp_path)
+    enrolled.add(tmp_path.resolve())
     _write_graph(tmp_path, built_at="d" * 40)
     message = graph_check.check(tmp_path)
     assert message is not None
@@ -171,9 +174,10 @@ def test_stale_graph_starts_a_background_refresh(tmp_path: Path, spawned: list[P
 
 
 def test_stale_and_dirty_still_reports_the_refresh_not_the_dirty_message(
-    tmp_path: Path, spawned: list[Path]
+    tmp_path: Path, spawned: list[Path], enrolled: set[Path]
 ) -> None:
     _repo(tmp_path)
+    enrolled.add(tmp_path.resolve())
     _write_graph(tmp_path, built_at="d" * 40)
     (tmp_path / "app.py").write_text("print('edited')\n", encoding="utf-8")
     message = graph_check.check(tmp_path)
@@ -184,13 +188,13 @@ def test_stale_and_dirty_still_reports_the_refresh_not_the_dirty_message(
 
 
 def test_running_refresh_is_reported_without_a_second_spawn(
-    tmp_path: Path, spawned: list[Path], monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, spawned: list[Path], enrolled: set[Path]
 ) -> None:
     _repo(tmp_path)
+    enrolled.add(tmp_path.resolve())
     graph = _write_graph(tmp_path, built_at="d" * 40)
     lock = graph.parent / graph_auto.LOCK_NAME
     lock.write_text(json.dumps({"pid": 1, "started_at": time.time(), "head": "h"}), encoding="utf-8")
-    monkeypatch.setattr(graph_auto, "_pid_alive", lambda pid: True)
     message = graph_check.check(tmp_path)
     assert message is not None
     assert "already running" in message
@@ -198,9 +202,10 @@ def test_running_refresh_is_reported_without_a_second_spawn(
 
 
 def test_failed_refresh_for_this_commit_reports_cooldown_and_the_manual_command(
-    tmp_path: Path, spawned: list[Path]
+    tmp_path: Path, spawned: list[Path], enrolled: set[Path]
 ) -> None:
     head = _repo(tmp_path)
+    enrolled.add(tmp_path.resolve())
     graph = _write_graph(tmp_path, built_at="d" * 40)
     (graph.parent / graph_auto.STATE_NAME).write_text(
         json.dumps({"head": head, "ok": False, "error": "graphify update failed (exit 2)",
@@ -215,9 +220,10 @@ def test_failed_refresh_for_this_commit_reports_cooldown_and_the_manual_command(
 
 
 def test_env_switch_restores_the_manual_stale_message(
-    tmp_path: Path, spawned: list[Path], monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, spawned: list[Path], monkeypatch: pytest.MonkeyPatch, enrolled: set[Path]
 ) -> None:
     _repo(tmp_path)
+    enrolled.add(tmp_path.resolve())
     _write_graph(tmp_path, built_at="d" * 40)
     monkeypatch.setenv(graph_auto.DISABLE_ENV, "0")
     message = graph_check.check(tmp_path)
@@ -261,11 +267,12 @@ def test_missing_graph_in_an_enrolled_repo_starts_a_build(
     assert spawned == [tmp_path]
 
 
-def test_linked_worktree_of_a_graphed_repo_gets_its_own_graph(
-    tmp_path: Path, spawned: list[Path]
+def test_linked_worktree_of_an_enrolled_repo_gets_its_own_graph(
+    tmp_path: Path, spawned: list[Path], enrolled: set[Path]
 ) -> None:
     primary = tmp_path / "primary"
     _repo(primary)
+    enrolled.add(primary.resolve())
     _write_graph(primary, built_at=_git(primary, "rev-parse", "HEAD"))
     worktree = tmp_path / "wt"
     _git(primary, "worktree", "add", "-q", str(worktree), "-b", "side")
@@ -273,3 +280,81 @@ def test_linked_worktree_of_a_graphed_repo_gets_its_own_graph(
     assert message is not None
     assert "worktree" in message and "background" in message
     assert spawned == [worktree]
+
+
+def test_worktree_of_an_unenrolled_repo_is_not_built_just_because_the_primary_has_a_graph(
+    tmp_path: Path, spawned: list[Path]
+) -> None:
+    primary = tmp_path / "primary"
+    _repo(primary)
+    _write_graph(primary, built_at=_git(primary, "rev-parse", "HEAD"))
+    worktree = tmp_path / "wt"
+    _git(primary, "worktree", "add", "-q", str(worktree), "-b", "side")
+    graph_check.check(worktree)
+    assert spawned == []
+
+
+def test_stale_graph_in_an_unenrolled_repo_gets_the_manual_message_and_no_spawn(
+    tmp_path: Path, spawned: list[Path]
+) -> None:
+    """A cloned repository can ship a graph; the machine registry, not the
+    graph, says whether this operator wants the harness to run in it."""
+    _repo(tmp_path)
+    _write_graph(tmp_path, built_at="d" * 40)
+    message = graph_check.check(tmp_path)
+    assert message is not None
+    assert "STALE" in message and "graph_refresh.py" in message
+    assert spawned == []
+
+
+def test_stale_graph_with_visible_output_reports_unavailable_without_a_run_command(
+    tmp_path: Path, spawned: list[Path], enrolled: set[Path]
+) -> None:
+    _repo(tmp_path)
+    (tmp_path / ".git" / "info" / "exclude").write_text("", encoding="utf-8")
+    enrolled.add(tmp_path.resolve())
+    _write_graph(tmp_path, built_at="d" * 40)
+    message = graph_check.check(tmp_path)
+    assert message is not None
+    assert "not ignored" in message and ".gitignore" in message
+    assert " run " not in message
+    assert spawned == []
+
+
+# --- the hook entry point never fails ------------------------------------------------
+
+
+def test_main_survives_a_numeric_cwd(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import io
+
+    seen: list[Path] = []
+    monkeypatch.setattr(graph_check, "check", lambda cwd, **kw: seen.append(cwd))
+    monkeypatch.setattr("sys.stdin", io.StringIO('{"cwd": 12345}'))
+    assert graph_check.main([]) == 0
+    assert seen == [Path.cwd()]
+
+
+def test_main_survives_undecodable_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+
+    monkeypatch.setattr(graph_check, "check", lambda cwd, **kw: None)
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(b"\xff\xfe\x00bad"), encoding="utf-8"))
+    assert graph_check.main([]) == 0
+
+
+def test_main_survives_a_message_the_console_cannot_encode(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+
+    class _BadOut:
+        def write(self, _text: str) -> int:
+            raise UnicodeEncodeError("ascii", "é", 0, 1, "cannot encode")
+
+        def flush(self) -> None:
+            return None
+
+    monkeypatch.setattr(graph_check, "check", lambda cwd, **kw: "café")
+    monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
+    monkeypatch.setattr("sys.stdout", _BadOut())
+    assert graph_check.main([]) == 0
