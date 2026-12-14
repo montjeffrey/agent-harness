@@ -1093,8 +1093,12 @@ def test_checkout_kind_needs_the_primary_to_list_the_worktree_back(tmp_path: Pat
         b"gitdir: a\x00b/.git/worktrees/x\n",
         b"gitdir: //nohost.invalid/share/r/.git/worktrees/x\n",
         b"gitdir: \\\\nohost.invalid\\share\\r\\.git\\worktrees\\x\n",
+        b"gitdir: \\/nohost.invalid/share/r/.git/worktrees/x\n",
+        b"gitdir: /\\nohost.invalid\\share\\r\\.git\\worktrees\\x\n",
+        b"gitdir: \\\\?\\UNC\\nohost.invalid\\share\\r\\.git\\worktrees\\x\n",
     ],
-    ids=["nul-byte", "network-path", "network-path-backslashes"],
+    ids=["nul-byte", "network-path", "network-path-backslashes", "mixed-slashes", "mixed-slashes-reversed",
+         "long-path-prefix"],
 )
 def test_checkout_kind_never_follows_a_malformed_or_network_gitdir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: bytes
@@ -1111,8 +1115,46 @@ def test_checkout_kind_never_follows_a_malformed_or_network_gitdir(
         return real(path)
 
     monkeypatch.setattr(graph_auto, "_read_small", spy)
+    looked = _spy_on_stat(monkeypatch)
     assert graph_auto.checkout_kind(folder) == ("other", None)
     assert reads == [folder / ".git"]  # nothing the gitfile names was opened
+    assert not [path for path in looked if "nohost" in path or "\x00" in path]  # nor even looked up
+
+
+def _spy_on_stat(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record every path handed to os.stat / os.lstat (pathlib goes through them too)."""
+    looked: list[str] = []
+    for name in ("stat", "lstat"):
+        real = getattr(os, name)
+
+        def spy(path: object, *args: object, _real: object = real, **kwargs: object) -> object:
+            looked.append(str(path))
+            return _real(path, *args, **kwargs)  # type: ignore[operator]
+
+        monkeypatch.setattr(os, name, spy)
+    return looked
+
+
+def test_a_network_path_in_the_primarys_back_link_is_never_looked_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    primary = tmp_path / "primary"
+    worktree = tmp_path / "wt"
+    _fake_linked(primary, worktree)
+    (primary / ".git" / "worktrees" / "wt" / "gitdir").write_text("\\/nohost.invalid/share/wt/.git\n", encoding="utf-8")
+    looked = _spy_on_stat(monkeypatch)
+    assert graph_auto.checkout_kind(worktree) == ("other", None)
+    assert not [path for path in looked if "nohost" in path]
+
+
+def test_the_worker_imports_nothing_through_a_relative_python_path(tmp_path: Path) -> None:
+    """graphify runs from the repository root, where a relative or empty
+    PYTHONPATH entry would put the repository's own files ahead of the standard library."""
+    one, two = str(tmp_path / "one"), str(tmp_path / "two")
+    mixed = os.pathsep.join(["relative", "", one, ".", two, ""])
+    assert graph_auto.local_only_env({"PYTHONPATH": mixed})["PYTHONPATH"] == os.pathsep.join([one, two])
+    assert graph_auto.local_only_env({"PythonPath": mixed})["PythonPath"] == os.pathsep.join([one, two])
+    assert "PYTHONPATH" not in graph_auto.local_only_env({"PYTHONPATH": os.pathsep.join(["relative", ""])})
 
 
 def test_checkout_kind_is_other_when_dot_git_is_neither_a_folder_nor_a_regular_file(tmp_path: Path) -> None:
@@ -1185,7 +1227,7 @@ def test_local_only_env_drops_tokens_passwords_and_service_addresses_under_other
         "GH_PAT": "a", "DB_PASS": "b", "PROXY_AUTH": "c", "DATABASE_URL": "postgres://u:p@h/d",
         "OPENAI_BASE_URL": "https://example.invalid", "SENTRY_DSN": "d", "MYSQL_PWD": "e",
     }
-    kept = {"PATH": "/bin", "PWD": "/work", "OLDPWD": "/", "PYTHONPATH": "/lib", "HTTPS_PROXY": "http://p:1"}
+    kept = {"PATH": "/bin", "PWD": "/work", "OLDPWD": "/", "HTTPS_PROXY": "http://p:1"}
     env = graph_auto.local_only_env({**dropped, **kept})
     assert not [name for name in dropped if name in env]
     for name, value in kept.items():
