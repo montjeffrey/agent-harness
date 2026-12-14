@@ -19,13 +19,14 @@ import pytest
 from harness import graph_auto, graph_location, graph_refresh, procinfo
 from harness.graph_auto import Decision
 
+AUTO_ENV = "AGENT_HARNESS_GRAPH_AUTO"
 NOW = 1_800_000_000.0
 STALE_BUILT = "d" * 40
 
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv(graph_auto.DISABLE_ENV, raising=False)
+    monkeypatch.setenv(AUTO_ENV, "1")  # switched on; the switch tests change it
     monkeypatch.delenv("HARNESS_GRAPH_BACKEND", raising=False)
 
 
@@ -302,9 +303,68 @@ def test_env_switch_disables_the_refresh(tmp_path: Path, monkeypatch: pytest.Mon
     _graph(tmp_path, STALE_BUILT)
     calls: list[Path] = []
     for value in ("0", "off", "FALSE", "No"):
-        monkeypatch.setenv(graph_auto.DISABLE_ENV, value)
+        monkeypatch.setenv(AUTO_ENV, value)
         assert _request(tmp_path, calls).decision is Decision.DISABLED
     assert calls == []
+
+
+def _switch_file() -> Path:
+    return Path.home() / ".agent-harness" / "graph-auto" / "enabled"
+
+
+def test_the_refresh_is_off_without_the_env_value_or_the_switch_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo(tmp_path)
+    _graph(tmp_path, STALE_BUILT)
+    monkeypatch.delenv(AUTO_ENV, raising=False)
+    calls: list[Path] = []
+    assert _request(tmp_path, calls).decision is Decision.DISABLED
+    monkeypatch.setenv(AUTO_ENV, "maybe")  # not a recognised value: the file decides
+    assert _request(tmp_path, calls).decision is Decision.DISABLED
+    assert calls == []
+
+
+def test_switch_resolution_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(AUTO_ENV, raising=False)
+    assert graph_auto.switch_status()[0] is False
+    _switch_file().parent.mkdir(parents=True)
+    _switch_file().write_text("", encoding="utf-8")
+    assert graph_auto.switch_status()[0] is True
+    for value in ("0", "off", "false", "no", " OFF "):
+        monkeypatch.setenv(AUTO_ENV, value)
+        assert graph_auto.switch_status()[0] is False
+    _switch_file().unlink()
+    for value in ("1", "on", "true", "YES"):
+        monkeypatch.setenv(AUTO_ENV, value)
+        assert graph_auto.switch_status()[0] is True
+
+
+def test_enable_disable_and_status_commands(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv(AUTO_ENV, raising=False)
+    assert graph_auto.main(["status"]) == 0
+    off = capsys.readouterr().out
+    assert "off" in off.lower() and "graph-auto" in off
+    assert not _switch_file().exists()
+
+    assert graph_auto.main(["enable"]) == 0
+    capsys.readouterr()
+    assert _switch_file().is_file()
+    assert graph_auto.main(["status"]) == 0
+    assert "on" in capsys.readouterr().out.lower()
+
+    monkeypatch.setenv(AUTO_ENV, "0")
+    assert graph_auto.main(["status"]) == 0
+    forced = capsys.readouterr().out
+    assert "off" in forced.lower() and AUTO_ENV in forced
+    monkeypatch.delenv(AUTO_ENV)
+
+    assert graph_auto.main(["disable"]) == 0
+    capsys.readouterr()
+    assert not _switch_file().exists()
+    assert graph_auto.main(["disable"]) == 0  # already off is not an error
 
 
 def test_missing_graph_is_not_built_unless_allowed(tmp_path: Path) -> None:

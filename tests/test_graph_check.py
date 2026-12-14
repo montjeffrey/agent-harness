@@ -11,13 +11,18 @@ import pytest
 
 from harness import graph_auto, graph_check, graph_location, memory_store
 
+AUTO_ENV = "AGENT_HARNESS_GRAPH_AUTO"
+
 
 @pytest.fixture(autouse=True)
 def spawned(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
-    """Never start a real background worker; record the requests instead."""
-    monkeypatch.delenv(graph_auto.DISABLE_ENV, raising=False)
+    """Never start a real background worker; record the requests instead.
+
+    Automatic refresh is switched on here; the "off" tests switch it off.
+    """
+    monkeypatch.setenv(AUTO_ENV, "1")
     calls: list[Path] = []
-    monkeypatch.setattr(graph_auto, "_spawn_worker", calls.append)
+    monkeypatch.setattr(graph_auto, "_spawn_worker", lambda root, *_rest: calls.append(root))
     return calls
 
 
@@ -107,7 +112,7 @@ def test_an_enrolled_repo_with_a_current_graph_is_not_asked_for_its_git_common_d
 
 
 def test_stale_graph_reports_refresh(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv(graph_auto.DISABLE_ENV, "0")  # the manual wording applies only when auto-refresh is off
+    monkeypatch.setenv(AUTO_ENV, "0")  # the manual wording applies only when auto-refresh is off
     _write_graph(tmp_path, built_at="dead" + "b" * 36)
     monkeypatch.setattr(graph_location, "git_head", lambda _root: "f" * 40)
     monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: False)
@@ -243,7 +248,7 @@ def test_env_switch_restores_the_manual_stale_message(
     _repo(tmp_path)
     enrolled.add(tmp_path.resolve())
     _write_graph(tmp_path, built_at="d" * 40)
-    monkeypatch.setenv(graph_auto.DISABLE_ENV, "0")
+    monkeypatch.setenv(AUTO_ENV, "0")
     message = graph_check.check(tmp_path)
     assert message is not None
     assert "STALE" in message and "graph_refresh.py" in message
@@ -337,6 +342,123 @@ def test_stale_graph_with_visible_output_reports_unavailable_without_a_run_comma
     assert "not ignored" in message and ".gitignore" in message
     assert " run " not in message
     assert spawned == []
+
+
+# --- automatic refresh is off unless this machine switched it on ---------------------
+
+
+def _main_manual_missing(cwd: Path) -> str:
+    """The missing-graph message as the released hook words it."""
+    refresh = graph_check._quote_for_display(str(graph_check.HARNESS_ROOT / "harness" / "graph_refresh.py"))
+    cwd_q = graph_check._quote_for_display(str(cwd))
+    return (
+        "[agent-harness] No code graph found for this project. Query "
+        "tools (graph_query.py) will not work until one is built. "
+        f"Build it with:\n  python {refresh} {cwd_q} --full\n"
+        "(needs graphify installed and an LLM backend; ~minutes to tens "
+        "of minutes on large repos -- confirm with the operator before "
+        "running)."
+    )
+
+
+def _main_manual_stale(root: Path, built: str, head: str) -> str:
+    refresh = graph_check._quote_for_display(str(graph_check.HARNESS_ROOT / "harness" / "graph_refresh.py"))
+    root_q = graph_check._quote_for_display(str(root))
+    return (
+        f"[agent-harness] Code graph is STALE: built at commit "
+        f"{built[:12]}, HEAD is {head[:12]}. Relationship queries may be "
+        f"outdated. Refresh with:\n  python {refresh} {root_q}"
+    )
+
+
+@pytest.fixture
+def switch_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Switch off, and any registry read, worktree lookup or refresh request fails the test."""
+    monkeypatch.delenv(AUTO_ENV, raising=False)
+
+    def boom(*_a: object, **_k: object) -> None:
+        raise AssertionError("nothing beyond the released hook's work may run while automatic refresh is off")
+
+    monkeypatch.setattr(memory_store, "is_enrolled", boom)
+    monkeypatch.setattr(memory_store, "git_common_dir", boom)
+    monkeypatch.setattr(graph_auto, "request_refresh", boom)
+
+
+def test_off_missing_graph_message_equals_the_released_text(tmp_path: Path, switch_off: None) -> None:
+    assert graph_check.check(tmp_path) == _main_manual_missing(tmp_path)
+
+
+def test_off_stale_graph_message_equals_the_released_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, switch_off: None, spawned: list[Path]
+) -> None:
+    built, head = "d" * 40, "f" * 40
+    _write_graph(tmp_path, built_at=built)
+    monkeypatch.setattr(graph_location, "git_head", lambda _root: head)
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: False)
+    assert graph_check.check(tmp_path) == _main_manual_stale(tmp_path, built, head)
+    assert spawned == []
+
+
+def test_off_dirty_invalid_unknown_and_fresh_are_the_released_messages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, switch_off: None
+) -> None:
+    head = "a" * 40
+    graph = _write_graph(tmp_path, built_at=head)
+    monkeypatch.setattr(graph_location, "git_head", lambda _root: head)
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: False)
+    assert graph_check.check(tmp_path) is None
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: True)
+    assert "Working tree has uncommitted changes" in (graph_check.check(tmp_path) or "")
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: None)
+    assert "Could not verify the code graph's git state" in (graph_check.check(tmp_path) or "")
+    graph.write_text('{"nodes": [truncated', encoding="utf-8")
+    assert f"Code graph at {graph} is INVALID" in (graph_check.check(tmp_path) or "")
+
+
+def test_off_in_an_enrolled_repository_starts_nothing(
+    tmp_path: Path, switch_off: None, spawned: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_graph(tmp_path, built_at="d" * 40)
+    monkeypatch.setattr(graph_location, "git_head", lambda _root: "f" * 40)
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: False)
+    message = graph_check.check(tmp_path)
+    assert message is not None and "STALE" in message and "started in the background" not in message
+    assert spawned == []
+
+
+def test_off_user_scope_stays_quiet_when_there_is_no_graph(tmp_path: Path, switch_off: None) -> None:
+    assert graph_check.check(tmp_path, user_scope=True) is None
+
+
+def test_the_switch_file_turns_it_on_and_an_env_off_value_beats_the_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spawned: list[Path], enrolled: set[Path]
+) -> None:
+    _repo(tmp_path)
+    enrolled.add(tmp_path.resolve())
+    _write_graph(tmp_path, built_at="d" * 40)
+    monkeypatch.delenv(AUTO_ENV, raising=False)
+    switch = Path.home() / ".agent-harness" / "graph-auto" / "enabled"
+    switch.parent.mkdir(parents=True)
+    switch.write_text("", encoding="utf-8")
+    message = graph_check.check(tmp_path)
+    assert message is not None and "started in the background" in message
+    assert spawned == [tmp_path]
+    monkeypatch.setenv(AUTO_ENV, "off")
+    again = graph_check.check(tmp_path)
+    assert again is not None and "STALE" in again
+    assert spawned == [tmp_path]
+
+
+def test_main_passes_user_scope_through(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+
+    seen: list[bool] = []
+    monkeypatch.setattr(graph_check, "check", lambda cwd, user_scope=False: seen.append(user_scope))
+    monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
+    assert graph_check.main(["--user-scope"]) == 0
+    monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
+    assert graph_check.main([]) == 0
+    assert seen == [True, False]
 
 
 # --- the hook entry point never fails ------------------------------------------------
