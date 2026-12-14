@@ -748,3 +748,160 @@ def test_cached_projects_are_labelled_for_keys_read_back_from_an_export() -> Non
     keys = telemetry_export.ProjectKeys.load()
     assert keys.key(key) == key
     assert keys.labels[key] == "repo"
+
+
+# --- a salt lost after use is not replaced -------------------------------------
+
+
+def _snapshot(root: Path) -> dict[str, bytes]:
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def _lose_the_salt(tmp_path: Path) -> tuple[Path, bytes, dict[str, bytes]]:
+    """A used machine whose salt file then vanished. Returns the export
+    folder, the lost salt, and the export's files as they were."""
+    _seed_store(_repo(tmp_path / "repo", "git@github.com:me/repo.git"))
+    out = tmp_path / "export"
+    telemetry_export.export_store(out)
+    salt = telemetry_store.key_salt()
+    telemetry_store.key_salt_path().unlink()
+    return out, salt, _snapshot(out)
+
+
+def test_a_salt_lost_after_use_is_not_recreated_and_nothing_is_rewritten(tmp_path: Path) -> None:
+    out, salt, before = _lose_the_salt(tmp_path)
+    with pytest.raises(telemetry_store.KeySaltError) as exc:
+        telemetry_export.export_store(out)
+    message = str(exc.value)
+    assert not telemetry_store.key_salt_path().exists()
+    assert _snapshot(out) == before
+    assert "--set-salt" in message
+    assert str(telemetry_export._key_cache_path()) in message
+    assert salt.hex() not in message
+
+
+def test_a_lost_salt_refuses_every_creating_path(tmp_path: Path) -> None:
+    _lose_the_salt(tmp_path)
+    with pytest.raises(telemetry_store.KeySaltError):
+        telemetry_store.key_salt()
+    with pytest.raises(telemetry_store.KeySaltError):
+        telemetry_export.compute_project_key(str(tmp_path / "repo"))
+    assert telemetry_store.key_salt(create=False) is None
+    assert not telemetry_store.key_salt_path().exists()
+
+
+def test_the_cli_reports_a_lost_salt_without_a_traceback_and_show_salt_does_not_create_one(
+    tmp_path: Path,
+) -> None:
+    out, _salt, before = _lose_the_salt(tmp_path)
+    for argv in (["export", "--to", str(out)], ["machine", "--show-salt"]):
+        with pytest.raises(SystemExit) as exc:
+            telemetry.main(argv)
+        assert "--set-salt" in str(exc.value.code)
+        assert str(telemetry_export._key_cache_path()) in str(exc.value.code)
+    assert not telemetry_store.key_salt_path().exists()
+    assert _snapshot(out) == before
+
+
+def test_setting_the_salt_again_lets_the_export_run(tmp_path: Path) -> None:
+    out, _salt, _before = _lose_the_salt(tmp_path)
+    telemetry_store.set_key_salt(SALT_A)
+    telemetry_export.export_store(out)
+    assert all(telemetry_export.is_project_key(r["project"]) for r in telemetry_export.iter_export(out))
+
+
+def test_removing_the_key_cache_accepts_new_keys_knowingly(tmp_path: Path) -> None:
+    out, _salt, _before = _lose_the_salt(tmp_path)
+    telemetry_export._key_cache_path().unlink()
+    telemetry_export.export_store(out)
+    assert telemetry_store.key_salt_path().exists()
+
+
+@pytest.mark.parametrize("cache", [
+    {"keys": {"/x/repo": "git:0123456789abcdef"}},  # unsalted, never had a salt
+    {"sources": {}},                                  # rewritten empty, no key was ever made
+])
+def test_a_cache_that_never_held_salted_keys_is_a_first_use(cache: dict) -> None:
+    path = telemetry_export._key_cache_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(cache), encoding="utf-8")
+    assert len(telemetry_store.key_salt()) == 32
+    assert telemetry_store.key_salt_path().exists()
+
+
+def test_an_unreadable_key_cache_is_a_first_use() -> None:
+    path = telemetry_export._key_cache_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{not json", encoding="utf-8")
+    assert len(telemetry_store.key_salt()) == 32
+
+
+# --- creating the salt without hard links -------------------------------------
+
+
+def _no_hard_links(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise OSError("hard links are not supported here")
+
+    monkeypatch.setattr(telemetry_store.os, "link", refuse)
+
+
+def _scratch_files() -> list[str]:
+    return [p.name for p in telemetry_store.key_salt_path().parent.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_without_hard_links_the_salt_is_still_whole_and_leaves_no_scratch_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _no_hard_links(monkeypatch)
+    salt = telemetry_store.key_salt()
+    assert len(salt) == 32
+    assert telemetry_store.key_salt() == salt
+    assert telemetry_store.key_salt_path().read_bytes() == (salt.hex() + "\n").encode("ascii")
+    assert _scratch_files() == []
+    if os.name != "nt":
+        assert telemetry_store.key_salt_path().stat().st_mode & 0o777 == 0o600
+
+
+def test_without_hard_links_an_existing_salt_is_not_overwritten(monkeypatch: pytest.MonkeyPatch) -> None:
+    telemetry_store.set_key_salt(SALT_A)
+    _no_hard_links(monkeypatch)
+    telemetry_store._create_key_salt(bytes.fromhex(SALT_B))
+    assert telemetry_store.key_salt() == bytes.fromhex(SALT_A)
+    assert _scratch_files() == []
+
+
+def test_a_failed_write_without_hard_links_leaves_no_invalid_salt(monkeypatch: pytest.MonkeyPatch) -> None:
+    _no_hard_links(monkeypatch)
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    # POSIX places the salt with an exclusive create and a write; Windows
+    # with a rename that refuses to replace. Break whichever step is used.
+    with monkeypatch.context() as patch:
+        patch.setattr(telemetry_store.os, "rename" if os.name == "nt" else "fdopen", fail)
+        with pytest.raises(OSError):
+            telemetry_store.key_salt()
+    assert not telemetry_store.key_salt_path().exists()
+    assert _scratch_files() == []
+    assert len(telemetry_store.key_salt()) == 32  # and the next use starts clean
+
+
+# --- the argv form of --set-salt ----------------------------------------------
+
+
+def test_set_salt_on_the_command_line_warns_without_echoing_it(capsys: pytest.CaptureFixture) -> None:
+    assert telemetry.main(["machine", "--set-salt", SALT_A]) == 0
+    captured = capsys.readouterr()
+    assert "--set-salt -" in captured.err
+    assert SALT_A not in captured.out + captured.err
+    assert telemetry_store.key_salt() == bytes.fromhex(SALT_A)
+
+
+def test_set_salt_from_stdin_does_not_warn(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    import io
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(SALT_A + "\n"))
+    assert telemetry.main(["machine", "--set-salt", "-"]) == 0
+    assert "warning" not in capsys.readouterr().err.lower()
