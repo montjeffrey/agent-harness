@@ -22,8 +22,8 @@ portable capabilities inside any project:
    blocks direct reads of `graph.json` and redirects to the query CLI, plus
    guidance baked into the instruction block.
 6. **Self-healing graph checks** -- a SessionStart hook (Claude Code) that
-   detects a missing or stale graph at the start of every session and hands
-   the agent the exact build/refresh command.
+   detects a stale graph at the start of every session, starts a local
+   background refresh itself, and tells the session in one line.
 
 This project only *generalizes* tooling -- it does not replace project-specific
 CI, git hooks, or CRM/business logic. Install it into any repo with one
@@ -285,6 +285,20 @@ From a source checkout, the equivalent is:
 python harness/graph_refresh.py <repo-root>          # fast: AST update + community re-naming
 python harness/graph_refresh.py <repo-root> --full   # full LLM re-documentation
 ```
+
+**Automatic refresh.** The SessionStart graph check refreshes a stale graph by itself. It triggers
+when the graph was built at a different commit than HEAD (or is corrupt), or
+when the graph is missing in a repository enrolled on this machine; uncommitted
+edits neither trigger nor suppress it. It starts one detached background
+`graphify update` and tells the session in one line. That pass is AST-only: no
+model is called and no API key is read, even when a backend is configured, so
+community names from an earlier model-backed `label` pass may revert to
+placeholders until the next manual refresh. Only one refresh runs at a time
+(a lock in `graphify-out/`), a failed attempt is not repeated for the same
+commit for an hour, and its log and state are `graphify-out/.auto-refresh.log`
+and `graphify-out/.auto-refresh.json`. A linked git worktree whose primary
+checkout has a graph gets its own graph. Set `AGENT_HARNESS_GRAPH_AUTO=0` to
+turn it off; the hook then only reports the manual command.
 
 For a new project, use the repairable one-command route instead of running
 individual graphify steps yourself:

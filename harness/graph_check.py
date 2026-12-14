@@ -1,22 +1,26 @@
-"""SessionStart hook: tell the agent when the code graph is missing, stale,
-dirty, invalid, or of unverifiable git state.
+"""SessionStart hook: keep the code graph current, or say why it is not.
 
 Claude Code runs this at session start with hook JSON on stdin ({"cwd": ...}).
-Anything printed to stdout is injected into the agent's context, so the agent
-knows to build/refresh the graph itself -- with the operator's consent --
-instead of silently working without one, or trusting a graph that is corrupt,
-stale, or was built against a working tree whose git state we could not
-verify.
+Anything printed to stdout is injected into the agent's context.
 
-Deliberately NEVER builds the graph itself: a full build can take tens of
-minutes and needs an LLM API key, so it must be an explicit action. This hook
-just closes the loop by making the gap visible every session.
+When the graph was built at a different commit than HEAD, or is corrupt, this
+starts ONE detached background refresh (`harness.graph_auto`) and tells the
+session in a single line. A missing graph is built the same way, but only in a
+repository this machine enrolled (or a linked worktree of one that has a
+graph), so the hook can be installed for every project without side effects.
+The refresh is `graphify update` only: AST-based, local, no model call, no API
+key. It never blocks the session, runs one at a time, and backs off after a
+failure. Set AGENT_HARNESS_GRAPH_AUTO=0 to turn it off; the hook then only
+reports, with the exact manual command.
 
-Classification is delegated entirely to `harness.graph_location.report_health`
--- this module only turns a `GraphHealth` value into a human-readable
-message. There is exactly one place that decides invalid/dirty/unknown/
-stale/fresh; duplicating that branching here would let the two drift (as
-happened before this module was refactored to call `report_health`).
+`--user-scope` (for a hook installed once for all projects): a repository that
+has no graph and is not eligible for an automatic build prints nothing.
+
+Classification of an existing graph is delegated to
+`harness.graph_location.report_health` -- this module only turns a
+`GraphHealth` value into a human-readable message. There is exactly one place
+that decides invalid/dirty/unknown/stale/fresh; duplicating that branching
+here would let the two drift.
 
 Always exits 0 -- a broken graph check must never block a session.
 """
@@ -27,11 +31,14 @@ import json
 import sys
 from pathlib import Path
 
-from harness import graph_location
+from harness import graph_auto, graph_location, memory_store
+from harness.graph_auto import Decision
 from harness.graph_location import GraphHealth
 from harness.graph_refresh import _quote_for_display
 
 HARNESS_ROOT = Path(__file__).resolve().parent.parent
+
+_REPORTED = (Decision.STARTED, Decision.RUNNING, Decision.COOLDOWN, Decision.UNAVAILABLE)
 
 
 def find_graph(start: Path) -> Path | None:
@@ -39,25 +46,73 @@ def find_graph(start: Path) -> Path | None:
     return graph_location.find_graph_in_repo(start)
 
 
-def check(cwd: Path) -> str | None:
+def _build_eligibility(root: Path) -> tuple[bool, bool]:
+    """`(may build a missing graph, root is a linked worktree)`.
+
+    A repository qualifies when this machine enrolled it, or when it is a
+    linked worktree whose primary checkout has a graph or is enrolled -- the
+    worktree then gets its own graph so answers match the code edited there.
+    """
+    common = memory_store.git_common_dir(root)
+    primary = common.parent if common is not None and common.name == ".git" else None
+    linked = primary is not None and primary.resolve() != root.resolve()
+    if memory_store.is_enrolled(root):
+        return True, linked
+    if linked and primary is not None:
+        has_graph = (primary / graph_location.GRAPH_RELATIVE_PATH).exists()
+        if has_graph or memory_store.is_enrolled(primary):
+            return True, True
+    return False, linked
+
+
+def _missing_graph(cwd: Path, user_scope: bool) -> str | None:
+    repo = graph_location.find_repo_root(cwd)
+    if repo is not None:
+        eligible, linked = _build_eligibility(repo)
+        if eligible:
+            outcome = graph_auto.request_refresh(repo, allow_build=True)
+            if outcome.decision is Decision.STARTED and linked:
+                return (
+                    "[agent-harness] No code graph for this worktree yet. A local build was "
+                    "started in the background (no model call) so this worktree gets its own "
+                    "graph and answers match the code being edited here."
+                )
+            if outcome.decision in _REPORTED:
+                return graph_auto.describe(outcome, repo)
+    if user_scope:
+        return None
+    target = repo or cwd
+    auto = _quote_for_display(str(HARNESS_ROOT / "harness" / "graph_auto.py"))
+    refresh = _quote_for_display(str(HARNESS_ROOT / "harness" / "graph_refresh.py"))
+    target_q = _quote_for_display(str(target))
+    return (
+        "[agent-harness] No code graph found for this project. Query "
+        "tools (graph_query.py) will not work until one is built. Build it "
+        "locally (AST only, no model call, no API key) with:\n"
+        f"  python {auto} run {target_q}\n"
+        "Optional model-backed community naming: "
+        f"python {refresh} {target_q} --full (needs graphify installed and a "
+        "model backend you configured; ~minutes to tens of minutes on large "
+        "repos -- confirm with the operator before running)."
+    )
+
+
+def check(cwd: Path, *, user_scope: bool = False) -> str | None:
     """Return a context message for the agent, or None when all is well."""
     refresh = HARNESS_ROOT / "harness" / "graph_refresh.py"
     refresh_q = _quote_for_display(str(refresh))
     graph_path = find_graph(cwd)
 
     if graph_path is None:
-        cwd_q = _quote_for_display(str(cwd))
-        return (
-            "[agent-harness] No code graph found for this project. Query "
-            "tools (graph_query.py) will not work until one is built. "
-            f"Build it with:\n  python {refresh_q} {cwd_q} --full\n"
-            "(needs graphify installed and an LLM backend; ~minutes to tens "
-            "of minutes on large repos -- confirm with the operator before "
-            "running)."
-        )
+        return _missing_graph(cwd, user_scope)
 
     repo_root = graph_path.parent.parent
     repo_root_q = _quote_for_display(str(repo_root))
+
+    outcome = graph_auto.request_refresh(repo_root)
+    if outcome.decision in _REPORTED:
+        return graph_auto.describe(outcome, repo_root)
+
     health = graph_location.report_health(graph_path, repo_root)
 
     if health is GraphHealth.INVALID:
@@ -97,14 +152,16 @@ def check(cwd: Path) -> str | None:
     return None
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    user_scope = "--user-scope" in args
     try:
         payload = json.load(sys.stdin)
         cwd = Path(payload.get("cwd") or Path.cwd())
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, OSError, AttributeError):
         cwd = Path.cwd()
     try:
-        message = check(cwd)
+        message = check(cwd, user_scope=user_scope)
     except Exception as exc:  # noqa: BLE001 -- never block a session start
         print(f"[agent-harness] graph check skipped ({exc})", file=sys.stderr)
         return 0
