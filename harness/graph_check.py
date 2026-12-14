@@ -47,59 +47,62 @@ def find_graph(start: Path) -> Path | None:
     return graph_location.find_graph_in_repo(start)
 
 
-def _eligibility(root: Path) -> tuple[bool, bool]:
-    """`(may refresh automatically, root is a linked worktree)`.
-
-    Consent comes from this machine's registry, never from the repository: a
-    cloned repository can ship a graph, a `.agent-harness/` folder or anything
-    else. A repository qualifies when this machine enrolled it, or when it is
-    a linked worktree whose primary checkout is enrolled -- the worktree then
-    gets its own graph so answers match the code edited there.
-    """
-    primary = _primary_checkout(root)
-    linked = primary is not None
-    if memory_store.is_enrolled(root):
-        return True, linked
-    if primary is not None and memory_store.is_enrolled(primary):
-        return True, True
-    return False, linked
-
-
-def _primary_checkout(root: Path) -> Path | None:
-    """The primary checkout when `root` is a linked worktree, else None (one git call)."""
-    common = memory_store.git_common_dir(root)
-    primary = common.parent if common is not None and common.name == ".git" else None
-    if primary is None or primary.resolve() == root.resolve():
-        return None
-    return primary
+_PREFIX = "[agent-harness] "
 
 
 def _may_refresh(root: Path) -> bool:
-    """`_eligibility(root)[0]`, asking git only when the registry does not settle it.
+    """Whether `root` is a primary checkout this machine enrolled.
 
-    Session start runs this for every repository that has a graph, so an
-    enrolled repository answers from the registry alone.
+    Consent comes from this machine's registry, never from the repository: a
+    cloned repository can ship a graph, a `.agent-harness/` folder or anything
+    else. Linked worktrees and submodules are never refreshed themselves.
     """
-    if memory_store.is_enrolled(root):
-        return True
-    primary = _primary_checkout(root)
-    return primary is not None and memory_store.is_enrolled(primary)
+    return graph_auto.checkout_kind(root)[0] == "primary" and memory_store.is_enrolled(root)
+
+
+def _requested(outcome: graph_auto.Outcome, root: Path) -> str | None:
+    """The session line for a request's outcome, or None when it has nothing to say."""
+    if outcome.decision in _REPORTED:
+        return graph_auto.describe(outcome, root)
+    return None
+
+
+def _linked_worktree(primary: Path, user_scope: bool) -> str | None:
+    """The line for a session in a linked worktree whose primary checkout is enrolled.
+
+    No graph is built per worktree. A stale or missing primary graph is
+    refreshed for the primary, and the session is told where the graph is.
+    """
+    lead = (
+        f"{_PREFIX}This is a linked worktree: no code graph is built per worktree; "
+        "the primary checkout's graph is used. "
+    )
+    reported = _requested(graph_auto.request_refresh(primary, allow_build=True), primary)
+    if reported is not None:
+        return lead + reported.removeprefix(_PREFIX)
+    graph = primary / graph_location.GRAPH_RELATIVE_PATH
+    if user_scope or not graph.exists():
+        return None
+    built = graph_auto.read_built_commit(graph) or "an unknown commit"
+    query = _quote_for_display(str(HARNESS_ROOT / "harness" / "graph_query.py"))
+    return (
+        f"{lead}It was built at {built[:12]}; query it with: "
+        f"python {query} --graph {_quote_for_display(str(graph))} <command> ..."
+    )
 
 
 def _missing_graph(cwd: Path, user_scope: bool) -> str | None:
     repo = graph_location.find_repo_root(cwd)
     if repo is not None:
-        eligible, linked = _eligibility(repo)
-        if eligible:
-            outcome = graph_auto.request_refresh(repo, allow_build=True)
-            if outcome.decision is Decision.STARTED and linked:
-                return (
-                    "[agent-harness] No code graph for this worktree yet. A local build was "
-                    "started in the background (no model call) so this worktree gets its own "
-                    "graph and answers match the code being edited here."
-                )
-            if outcome.decision in _REPORTED:
-                return graph_auto.describe(outcome, repo)
+        kind, primary = graph_auto.checkout_kind(repo)
+        if kind == "linked" and primary is not None and memory_store.is_enrolled(primary):
+            line = _linked_worktree(primary, user_scope)
+            if line is not None:
+                return line
+        elif _may_refresh(repo):
+            reported = _requested(graph_auto.request_refresh(repo, allow_build=True), repo)
+            if reported is not None:
+                return reported
     if user_scope:
         return None
     target = repo or cwd
@@ -109,7 +112,7 @@ def _missing_graph(cwd: Path, user_scope: bool) -> str | None:
     return (
         "[agent-harness] No code graph found for this project. Query "
         "tools (graph_query.py) will not work until one is built. Build it "
-        "locally (AST only, no model call, no API key) with:\n"
+        "locally (AST only; no hosted model is called and no API key is passed on) with:\n"
         f"  python {auto} run {target_q}\n"
         "Optional model-backed community naming: "
         f"python {refresh} {target_q} --full (needs graphify installed and a "
@@ -191,9 +194,9 @@ def check(cwd: Path, *, user_scope: bool = False) -> str | None:
         return _missing_graph(cwd, user_scope)
     repo_root = graph_path.parent.parent
     if _may_refresh(repo_root):
-        outcome = graph_auto.request_refresh(repo_root)
-        if outcome.decision in _REPORTED:
-            return graph_auto.describe(outcome, repo_root)
+        reported = _requested(graph_auto.request_refresh(repo_root), repo_root)
+        if reported is not None:
+            return reported
     return _health_message(graph_path, repo_root)
 
 

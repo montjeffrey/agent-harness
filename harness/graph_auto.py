@@ -211,6 +211,48 @@ def enabled() -> bool:
     return switch_status()[0]
 
 
+_GITFILE_MAX_BYTES = 4096
+
+
+def checkout_kind(root: Path) -> tuple[str, Path | None]:
+    """`(kind, primary)` for `root`, read from its `.git` entry without running git.
+
+    kind is "primary" (`.git` is a folder), "linked" (a worktree: `.git` is a
+    file whose `gitdir:` names `<primary>/.git/worktrees/<name>`; `primary` is
+    that checkout), "none" (no `.git`), or "other" (a submodule's gitfile, a
+    separate git dir, or anything unreadable or odd). Only a primary checkout
+    is ever refreshed or built.
+    """
+    dotgit = Path(root) / ".git"
+    try:
+        if dotgit.is_dir():
+            return "primary", None
+        if not dotgit.exists():
+            return "none", None
+        with dotgit.open("rb") as fh:
+            text = fh.read(_GITFILE_MAX_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return "other", None
+    primary = _worktree_primary(Path(root), text)
+    return ("linked", primary) if primary is not None else ("other", None)
+
+
+def _worktree_primary(root: Path, gitfile_text: str) -> Path | None:
+    line = next((ln for ln in gitfile_text.splitlines() if ln.startswith("gitdir:")), "")
+    value = line[len("gitdir:"):].strip()
+    if not value:
+        return None
+    gitdir = Path(value)
+    if not gitdir.is_absolute():
+        gitdir = root / gitdir
+    gitdir = Path(os.path.normpath(gitdir))
+    admin = gitdir.parent  # <primary>/.git/worktrees
+    if admin.name != "worktrees" or admin.parent.name != ".git":
+        return None
+    primary = admin.parent.parent
+    return primary if (primary / ".git").is_dir() else None
+
+
 def repo_state_dir(repo_root: Path) -> Path:
     """One folder per repository inside the state folder, named by its project id."""
     return state_dir() / memory_store.project_id_for(repo_root)
@@ -359,6 +401,13 @@ def _request_refresh(
     current = time.time() if now is None else now
     if not enabled():
         return Outcome(Decision.DISABLED)
+    if checkout_kind(repo_root)[0] in ("linked", "other"):
+        return Outcome(
+            Decision.UNAVAILABLE,
+            "automatic refresh covers primary checkouts only; a linked worktree uses its "
+            "primary checkout's graph",
+            manual=False,
+        )
     needed, reason, built, head = assess(repo_root)
     if not needed or (reason == "missing" and not allow_build):
         return Outcome(Decision.NOT_NEEDED, built=built, head=head)
