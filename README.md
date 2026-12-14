@@ -684,7 +684,9 @@ agent-harness-telemetry machine --set-salt -   # on each other machine; paste it
 ```
 
 `--set-salt -` reads the salt from stdin so it stays out of shell history: at
-a terminal it prompts with the input hidden, and it also accepts a pipe.
+a terminal it prompts with the input hidden, and it also accepts a pipe. A
+terminal that Python does not see as one (Git Bash without `winpty`, for
+example) gets no prompt and shows what you paste.
 `--set-salt HEX` also works but prints a warning, because the value then sits
 in shell history and the process list. A salt is exactly 64 hex characters and
 not one repeated byte. Use the value `--show-salt` printed and do not invent
@@ -695,10 +697,12 @@ machines'.
 
 If the salt file is missing on first use, it is created. A salt that goes
 missing after it was made or set on this machine is not re-created: every
-command that needs it, `baseline --from` included, stops and says to restore
+command that needs it, `baseline` included, stops and says to restore
 it with `--set-salt -`, or which two files to delete if you accept new keys
 (the marker `~/.agent-harness/project-key-salt.made` and the key cache
-`~/.agent-harness/telemetry/project_keys.json`). If the file is empty,
+`~/.agent-harness/telemetry/project_keys.json`). When the marker or the cache
+cannot be opened at that moment, the command stops as well and asks you to
+run it again rather than delete anything. If the file is empty,
 damaged, unreadable or locked, or cannot be written, commands stop with a
 one-line error instead of making a new one, because a new salt would silently
 re-key every project. Run `--set-salt -` to repair a damaged one.

@@ -210,43 +210,51 @@ def key_salt_marker_path() -> Path:
     return path.with_name(path.name + ".made")
 
 
-def _mark_salt_made() -> None:
+def _mark_salt_made(required: bool = False) -> None:
+    """Write the marker. When the salt was just made or set (`required`), a
+    marker that cannot be written is reported, because without it a later
+    loss of the salt could go unnoticed; on a plain read it is best effort."""
     marker = key_salt_marker_path()
     try:
         if not marker.exists():
             marker.touch()
-    except OSError:
-        pass  # best effort: the key cache is the second line of evidence
+    except OSError as exc:
+        if required:
+            raise KeySaltError(
+                f"the project-key salt is in place, but its marker {marker} could not be written ({exc}); "
+                "run the command again so that a later loss of the salt is noticed"
+            ) from None
 
 
-def _lost_salt_evidence() -> str | None:
+def _lost_salt_evidence() -> tuple[str, bool] | None:
     """Why a missing salt counts as lost, or None when none was ever made.
 
-    Evidence is the marker file, or a non-empty ``sources`` map in the key
-    cache: a project's source is cached only after the salt for its key was
-    obtained. The unsalted ``keys`` format, an empty ``sources`` map and a
-    cache that is not JSON are not evidence. A marker or cache that cannot be
-    opened right now (locked, no permission) is treated as evidence, because
-    not being able to tell is not a first use.
+    Returns ``(reason, known)``. Known evidence is the marker file, or a
+    non-empty ``sources`` map in the key cache: a project's source is cached
+    only after the salt for its key was obtained. The unsalted ``keys``
+    format, an empty ``sources`` map and a cache that is not JSON are not
+    evidence. A marker or cache that cannot be opened right now (locked, no
+    permission) also stops a new salt, with ``known`` False: not being able
+    to tell is not a first use, and not a reason to delete anything either.
     """
     try:
         os.stat(key_salt_marker_path())
-        return "one was made or set on this machine before"
+        return "one was made or set on this machine before", True
     except FileNotFoundError:
         pass
     except OSError as exc:
-        return f"its marker file cannot be checked ({exc})"
+        return f"its marker file cannot be checked ({exc})", False
     try:
         data = json.loads(key_cache_path().read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
     except OSError as exc:
-        return f"the key cache cannot be read right now ({exc})"
+        return f"the key cache cannot be read right now ({exc})", False
     except ValueError:
         return None
     sources = data.get("sources") if isinstance(data, dict) else None
     if isinstance(sources, dict) and sources:
-        return "this machine has already exported keys made with one"
+        return "this machine has already exported keys made with one", True
     return None
 
 
@@ -292,8 +300,9 @@ def _read_key_salt(path: Path) -> bytes | None:
     if not raw.strip():
         raise KeySaltError(
             f"the project-key salt file is empty (a first use may have been interrupted). If no other machine "
-            f"uses this machine's salt, delete {path} and run again; otherwise restore it with "
-            "`agent-harness-telemetry machine --set-salt -` and the salt from another machine"
+            f"uses this machine's salt, delete {path} and, if it exists, {key_salt_marker_path()}, and run "
+            "again; otherwise restore it with `agent-harness-telemetry machine --set-salt -` and the salt from "
+            "another machine"
         )
     try:
         return parse_key_salt(raw.decode("utf-8"))
@@ -410,8 +419,15 @@ def key_salt(create: bool = True) -> bytes | None:
         salt = _read_key_salt(path)  # another process may have made it since the first read
         if salt is not None:
             return salt
+        reason, known = evidence
+        if not known:
+            raise KeySaltError(
+                f"the project-key salt {path} is missing, and {reason}, so it is not known whether one existed "
+                "here and no new salt was made: run the command again, and if this keeps happening, restore the "
+                "salt from another machine with `agent-harness-telemetry machine --set-salt -`"
+            )
         raise KeySaltError(
-            f"the project-key salt {path} is missing, but {evidence}; "
+            f"the project-key salt {path} is missing, but {reason}; "
             "making a new salt would silently re-key every project. Either restore the salt from another machine "
             "with `agent-harness-telemetry machine --set-salt -`, or, to accept new keys knowingly, "
             f"delete {key_salt_marker_path()} and {key_cache_path()} and run again"
@@ -425,7 +441,7 @@ def key_salt(create: bool = True) -> bytes | None:
     salt = _read_key_salt(path)  # whichever writer won
     if salt is None:
         raise KeySaltError(f"could not create the project-key salt at {path}")
-    _mark_salt_made()
+    _mark_salt_made(required=True)
     return salt
 
 
@@ -440,7 +456,7 @@ def set_key_salt(value: str) -> bytes:
         _write_key_salt(salt)
     except OSError as exc:
         raise KeySaltError(_salt_write_failed(key_salt_path(), exc)) from None
-    _mark_salt_made()
+    _mark_salt_made(required=True)
     return salt
 
 
