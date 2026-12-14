@@ -786,7 +786,10 @@ def test_a_lost_salt_refuses_every_creating_path(tmp_path: Path) -> None:
         telemetry_store.key_salt()
     with pytest.raises(telemetry_store.KeySaltError):
         telemetry_export.compute_project_key(str(tmp_path / "repo"))
-    assert telemetry_store.key_salt(create=False) is None
+    with pytest.raises(telemetry_store.KeySaltError):
+        telemetry_store.key_salt(create=False)  # a reader stops too, it does not go on without labels
+    with pytest.raises(telemetry_store.KeySaltError):
+        _ = telemetry_export.ProjectKeys.load().labels  # what `baseline --from` reads
     assert not telemetry_store.key_salt_path().exists()
 
 
@@ -810,11 +813,117 @@ def test_setting_the_salt_again_lets_the_export_run(tmp_path: Path) -> None:
     assert all(telemetry_export.is_project_key(r["project"]) for r in telemetry_export.iter_export(out))
 
 
-def test_removing_the_key_cache_accepts_new_keys_knowingly(tmp_path: Path) -> None:
+def test_removing_the_evidence_accepts_new_keys_knowingly(tmp_path: Path) -> None:
     out, _salt, _before = _lose_the_salt(tmp_path)
+    with pytest.raises(telemetry_store.KeySaltError) as exc:
+        telemetry_export.export_store(out)
+    marker = telemetry_store.key_salt_marker_path()
+    assert str(marker) in str(exc.value)  # the message names both files to delete
     telemetry_export._key_cache_path().unlink()
+    marker.unlink()
     telemetry_export.export_store(out)
     assert telemetry_store.key_salt_path().exists()
+
+
+def test_a_salt_that_was_only_shown_is_not_recreated_after_it_is_lost() -> None:
+    """`machine --show-salt` makes the salt so it can be copied to another
+    machine. No project has been keyed yet, so the key cache holds nothing:
+    the salt itself must leave the evidence."""
+    first = telemetry_store.key_salt()
+    telemetry_store.key_salt_path().unlink()
+    with pytest.raises(telemetry_store.KeySaltError) as exc:
+        telemetry_store.key_salt()
+    assert not telemetry_store.key_salt_path().exists()
+    assert first.hex() not in str(exc.value)
+
+
+def test_a_salt_that_was_set_is_not_recreated_after_it_is_lost() -> None:
+    telemetry_store.set_key_salt(SALT_A)
+    telemetry_store.key_salt_path().unlink()
+    with pytest.raises(telemetry_store.KeySaltError):
+        telemetry_store.key_salt()
+    assert not telemetry_store.key_salt_path().exists()
+
+
+def test_a_salt_placed_by_hand_leaves_evidence_once_it_is_read() -> None:
+    path = telemetry_store.key_salt_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(SALT_A + "\n", encoding="utf-8")
+    assert telemetry_store.key_salt() == bytes.fromhex(SALT_A)
+    path.unlink()
+    with pytest.raises(telemetry_store.KeySaltError):
+        telemetry_store.key_salt()
+
+
+def test_a_key_cache_that_cannot_be_opened_stops_instead_of_making_a_new_salt() -> None:
+    """A cache that is locked or otherwise unreadable right now may well list
+    salted projects. Not being able to tell is not a first use."""
+    cache = telemetry_export._key_cache_path()
+    cache.mkdir(parents=True)  # opening it fails with an OS error on every platform
+    with pytest.raises(telemetry_store.KeySaltError):
+        telemetry_store.key_salt()
+    assert not telemetry_store.key_salt_path().exists()
+
+
+def test_an_empty_salt_file_is_reported_as_a_possibly_interrupted_first_use() -> None:
+    path = telemetry_store.key_salt_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"")
+    with pytest.raises(telemetry_store.KeySaltError, match="salt file is empty") as exc:
+        telemetry_store.key_salt()
+    assert "--set-salt" in str(exc.value) and "interrupted" in str(exc.value)
+    assert path.read_bytes() == b""
+
+
+# --- write failures and the terminal prompt -----------------------------------
+
+
+def test_a_salt_that_cannot_be_written_stops_without_a_traceback_and_changes_nothing(
+    capsys: pytest.CaptureFixture,
+) -> None:
+    """The salt path is a directory, so the write fails with an OS error. The
+    user gets one line, and the label given in the same command is not saved."""
+    telemetry_store.key_salt_path().mkdir(parents=True)
+    with pytest.raises(SystemExit) as exc:
+        telemetry.main(["machine", "--label", "new-label", "--set-salt", SALT_A])
+    message = str(exc.value.code)
+    assert "could not write the project-key salt" in message
+    assert SALT_A not in message
+    assert (telemetry_store.machine_identity(create=False) or {}).get("label") != "new-label"
+
+
+def test_a_first_salt_that_cannot_be_written_raises_the_salt_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def denied(_salt: bytes) -> None:
+        raise PermissionError("the folder is read-only")
+
+    monkeypatch.setattr(telemetry_store, "_create_key_salt", denied)
+    with pytest.raises(telemetry_store.KeySaltError, match="could not write"):
+        telemetry_store.key_salt()
+
+
+def test_set_salt_from_a_terminal_prompts_and_hides_the_input(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    import getpass
+    import io
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    prompts: list[str] = []
+
+    def hidden(prompt: str = "") -> str:
+        prompts.append(prompt)
+        return SALT_A
+
+    monkeypatch.setattr("sys.stdin", Terminal(""))
+    monkeypatch.setattr(getpass, "getpass", hidden)
+    assert telemetry.main(["machine", "--set-salt", "-"]) == 0
+    assert len(prompts) == 1 and prompts[0].strip()
+    captured = capsys.readouterr()
+    assert SALT_A not in captured.out + captured.err
+    assert telemetry_store.key_salt() == bytes.fromhex(SALT_A)
 
 
 @pytest.mark.parametrize("cache", [
