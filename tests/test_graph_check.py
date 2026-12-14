@@ -215,9 +215,13 @@ def test_running_refresh_is_reported_without_a_second_spawn(
 ) -> None:
     _repo(tmp_path)
     enrolled.add(tmp_path.resolve())
-    graph = _write_graph(tmp_path, built_at="d" * 40)
-    lock = graph.parent / graph_auto.LOCK_NAME
-    lock.write_text(json.dumps({"pid": 1, "started_at": time.time(), "head": "h"}), encoding="utf-8")
+    _write_graph(tmp_path, built_at="d" * 40)
+    lock = Path.home() / ".agent-harness" / "graph-auto" / "refresh.lock"
+    lock.parent.mkdir(parents=True)
+    lock.write_text(
+        json.dumps({"pid": 1, "started_at": time.time(), "head": "h", "repo": str(tmp_path)}),
+        encoding="utf-8",
+    )
     message = graph_check.check(tmp_path)
     assert message is not None
     assert "already running" in message
@@ -229,8 +233,10 @@ def test_failed_refresh_for_this_commit_reports_cooldown_and_the_manual_command(
 ) -> None:
     head = _repo(tmp_path)
     enrolled.add(tmp_path.resolve())
-    graph = _write_graph(tmp_path, built_at="d" * 40)
-    (graph.parent / graph_auto.STATE_NAME).write_text(
+    _write_graph(tmp_path, built_at="d" * 40)
+    state = Path.home() / ".agent-harness" / "graph-auto" / memory_store.project_id_for(tmp_path) / "state.json"
+    state.parent.mkdir(parents=True)
+    state.write_text(
         json.dumps({"head": head, "ok": False, "error": "graphify update failed (exit 2)",
                     "started_at": time.time() - 60, "finished_at": time.time() - 30, "seconds": 30}),
         encoding="utf-8",
@@ -339,7 +345,7 @@ def test_stale_graph_with_visible_output_reports_unavailable_without_a_run_comma
     _write_graph(tmp_path, built_at="d" * 40)
     message = graph_check.check(tmp_path)
     assert message is not None
-    assert "not ignored" in message and ".gitignore" in message
+    assert "not ignored" in message and ".gitignore" not in message
     assert " run " not in message
     assert spawned == []
 
