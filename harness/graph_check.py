@@ -118,23 +118,23 @@ def _missing_graph(cwd: Path, user_scope: bool) -> str | None:
     )
 
 
-def check(cwd: Path, *, user_scope: bool = False) -> str | None:
-    """Return a context message for the agent, or None when all is well."""
-    refresh = HARNESS_ROOT / "harness" / "graph_refresh.py"
-    refresh_q = _quote_for_display(str(refresh))
-    graph_path = find_graph(cwd)
+def _manual_missing(cwd: Path) -> str:
+    refresh_q = _quote_for_display(str(HARNESS_ROOT / "harness" / "graph_refresh.py"))
+    cwd_q = _quote_for_display(str(cwd))
+    return (
+        "[agent-harness] No code graph found for this project. Query "
+        "tools (graph_query.py) will not work until one is built. "
+        f"Build it with:\n  python {refresh_q} {cwd_q} --full\n"
+        "(needs graphify installed and an LLM backend; ~minutes to tens "
+        "of minutes on large repos -- confirm with the operator before "
+        "running)."
+    )
 
-    if graph_path is None:
-        return _missing_graph(cwd, user_scope)
 
-    repo_root = graph_path.parent.parent
+def _health_message(graph_path: Path, repo_root: Path) -> str | None:
+    """The manual message for an existing graph's health, or None when it is fine."""
+    refresh_q = _quote_for_display(str(HARNESS_ROOT / "harness" / "graph_refresh.py"))
     repo_root_q = _quote_for_display(str(repo_root))
-
-    if _may_refresh(repo_root):
-        outcome = graph_auto.request_refresh(repo_root)
-        if outcome.decision in _REPORTED:
-            return graph_auto.describe(outcome, repo_root)
-
     health = graph_location.report_health(graph_path, repo_root)
 
     if health is GraphHealth.INVALID:
@@ -170,8 +170,31 @@ def check(cwd: Path, *, user_scope: bool = False) -> str | None:
         )
 
     # FRESH or MISSING (MISSING can't actually happen here -- graph_path
-    # already exists, having just been discovered above).
+    # already exists, having just been discovered by the caller).
     return None
+
+
+def _manual_check(cwd: Path, user_scope: bool) -> str | None:
+    """Automatic refresh is off: exactly the released hook's report, plus the quiet flag."""
+    graph_path = find_graph(cwd)
+    if graph_path is None:
+        return None if user_scope else _manual_missing(cwd)
+    return _health_message(graph_path, graph_path.parent.parent)
+
+
+def check(cwd: Path, *, user_scope: bool = False) -> str | None:
+    """Return a context message for the agent, or None when all is well."""
+    if not graph_auto.enabled():
+        return _manual_check(cwd, user_scope)
+    graph_path = find_graph(cwd)
+    if graph_path is None:
+        return _missing_graph(cwd, user_scope)
+    repo_root = graph_path.parent.parent
+    if _may_refresh(repo_root):
+        outcome = graph_auto.request_refresh(repo_root)
+        if outcome.decision in _REPORTED:
+            return graph_auto.describe(outcome, repo_root)
+    return _health_message(graph_path, repo_root)
 
 
 def _cwd_from_stdin() -> Path:

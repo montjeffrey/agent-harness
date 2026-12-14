@@ -30,7 +30,9 @@ Guarantees:
 * **Independent of the working tree.** Uncommitted edits neither trigger nor
   suppress a refresh; only the commit gap does.
 
-Opt out with `AGENT_HARNESS_GRAPH_AUTO=0` (also `off`, `false`, `no`).
+Off by default. `python graph_auto.py enable` (or `AGENT_HARNESS_GRAPH_AUTO=1`)
+switches it on for this machine; `disable` (or `AGENT_HARNESS_GRAPH_AUTO=0`)
+switches it off again; `status` says which and why.
 
 State lives beside the graph, inside `graphify-out/`: `.auto-refresh.json`
 (last attempt), `.auto-refresh.lock` (a running worker) and
@@ -61,8 +63,10 @@ from harness import atomicwrite, graph_location, graph_refresh, pathsafe, procin
 
 log = logging.getLogger(__name__)
 
-DISABLE_ENV = "AGENT_HARNESS_GRAPH_AUTO"
-_DISABLED_VALUES = frozenset({"0", "off", "false", "no"})
+SWITCH_ENV = "AGENT_HARNESS_GRAPH_AUTO"
+_OFF_VALUES = frozenset({"0", "off", "false", "no"})
+_ON_VALUES = frozenset({"1", "on", "true", "yes"})
+SWITCH_NAME = "enabled"
 
 STATE_NAME = ".auto-refresh.json"
 LOCK_NAME = ".auto-refresh.lock"
@@ -173,8 +177,37 @@ def assess(repo_root: Path) -> tuple[bool, str, str | None, str | None]:
 # --- request side -------------------------------------------------------------------------
 
 
-def _disabled() -> bool:
-    return os.environ.get(DISABLE_ENV, "").strip().lower() in _DISABLED_VALUES
+def state_dir() -> Path:
+    """Where this machine keeps the switch (and, later, the refresh state)."""
+    return Path.home() / ".agent-harness" / "graph-auto"
+
+
+def switch_file() -> Path:
+    return state_dir() / SWITCH_NAME
+
+
+def switch_status() -> tuple[bool, str]:
+    """`(on, why)`: the environment variable first, then the machine's switch file.
+
+    Costs one environment read and, when the variable does not decide, one
+    file-existence check: no git, no registry.
+    """
+    value = os.environ.get(SWITCH_ENV, "").strip().lower()
+    if value in _OFF_VALUES:
+        return False, f"{SWITCH_ENV} is set to {value!r}"
+    if value in _ON_VALUES:
+        return True, f"{SWITCH_ENV} is set to {value!r}"
+    try:
+        present = switch_file().exists()
+    except OSError:
+        present = False
+    if present:
+        return True, f"switched on by {switch_file()}"
+    return False, "off by default (no switch file)"
+
+
+def enabled() -> bool:
+    return switch_status()[0]
 
 
 def _read_json(path: Path) -> dict | None:
@@ -316,9 +349,9 @@ def _request_refresh(
     repo_root: Path, allow_build: bool, now: float | None, spawn: Callable[[Path], None] | None,
 ) -> Outcome:
     current = time.time() if now is None else now
+    if not enabled():
+        return Outcome(Decision.DISABLED)
     needed, reason, built, head = assess(repo_root)
-    if _disabled():
-        return Outcome(Decision.DISABLED, built=built, head=head)
     if not needed or (reason == "missing" and not allow_build):
         return Outcome(Decision.NOT_NEEDED, built=built, head=head)
     refused = _refusal(repo_root)
@@ -618,14 +651,45 @@ def describe(outcome: Outcome, repo_root: Path) -> str | None:
     return None
 
 
+def _print_status() -> None:
+    on, why = switch_status()
+    print(f"automatic graph refresh: {'on' if on else 'off'} ({why})")
+    print(f"state folder: {state_dir()}")
+
+
+def _set_switch(turn_on: bool) -> int:
+    path = switch_file()
+    try:
+        if turn_on:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("", encoding="utf-8")
+        else:
+            path.unlink(missing_ok=True)
+    except OSError as exc:
+        print(f"could not change {path}: {exc}", file=sys.stderr)
+        return 1
+    _print_status()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Local-only background refresh of the code graph.")
-    parser.add_argument("action", choices=("run", "request"))
-    parser.add_argument("repo_root", type=Path)
+    parser.add_argument("action", choices=("run", "request", "enable", "disable", "status"))
+    parser.add_argument("repo_root", type=Path, nargs="?")
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    if args.action in ("enable", "disable"):
+        return _set_switch(args.action == "enable")
+    if args.action == "status":
+        _print_status()
+        return 0
+    if args.repo_root is None:
+        parser.error(f"{args.action} needs a repository root")
     if args.action == "run":
         return run_worker(args.repo_root)
-    line = describe(request_refresh(args.repo_root, allow_build=True), args.repo_root)
+    outcome = request_refresh(args.repo_root, allow_build=True)
+    line = describe(outcome, args.repo_root)
+    if outcome.decision is Decision.DISABLED:
+        line = "[agent-harness] Automatic graph refresh is off; switch it on with: python graph_auto.py enable"
     if line:
         print(line)
     return 0

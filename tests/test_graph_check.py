@@ -445,7 +445,9 @@ def test_the_switch_file_turns_it_on_and_an_env_off_value_beats_the_file(
     assert spawned == [tmp_path]
     monkeypatch.setenv(AUTO_ENV, "off")
     again = graph_check.check(tmp_path)
-    assert again is not None and "STALE" in again
+    # (the repository holds the isolated home, so the manual report may say dirty or stale)
+    assert again is not None and "started in the background" not in again
+    assert "graph_refresh.py" in again
     assert spawned == [tmp_path]
 
 
