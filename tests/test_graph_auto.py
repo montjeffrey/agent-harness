@@ -608,6 +608,22 @@ def test_an_abandoned_takeover_guard_is_cleared_and_the_next_worker_proceeds(tmp
     assert ran == [tmp_path]
 
 
+def test_a_takeover_guard_dated_in_the_future_does_not_block_forever(tmp_path: Path) -> None:
+    """A clock set back, or a restored folder, can leave a guard whose file
+    time is ahead of now. It is abandoned too, never 'just created'."""
+    _repo(tmp_path)
+    _write_lock(tmp_path, started_at=NOW - graph_auto.LOCK_STALE_SECONDS - 1)
+    guard = _takeover_guard(tmp_path)
+    guard.write_text("", encoding="utf-8")
+    ahead = time.time() + 3600
+    os.utime(guard, (ahead, ahead))
+    ran: list[Path] = []
+    assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW) == 0
+    assert ran == [] and not guard.exists()  # this attempt only clears it
+    assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW) == 0
+    assert ran == [tmp_path]
+
+
 def test_takeover_loses_when_a_rival_creates_the_lock_first(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
