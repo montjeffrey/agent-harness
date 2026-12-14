@@ -1,8 +1,9 @@
 """Tests for harness.graph_auto: the detached, local-only background refresh.
 
-No test here runs a real graphify, touches the network or sleeps. Git is real
-(a throwaway `git init` repository); the worker, the spawner and the clock are
-injected.
+No test here runs a real graphify or touches the network. Git is real (a
+throwaway `git init` repository); the worker, the spawner and the clock are
+injected. The one exception to both is the last test, which starts a real
+detached worker and polls (sleeping) for its record.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from harness import graph_auto, graph_location, graph_refresh, procinfo
+from harness import graph_auto, graph_location, graph_refresh, memory_store, procinfo
 from harness.graph_auto import Decision
 
 AUTO_ENV = "AGENT_HARNESS_GRAPH_AUTO"
@@ -62,14 +63,32 @@ def _graph(root: Path, built: str | None) -> Path:
     return path
 
 
+def _sdir() -> Path:
+    """The machine-wide folder the refresh keeps its lock, state and logs in."""
+    return Path.home() / ".agent-harness" / "graph-auto"
+
+
+def _lock_path() -> Path:
+    return _sdir() / "refresh.lock"
+
+
+def _repo_dir(root: Path) -> Path:
+    return _sdir() / memory_store.project_id_for(root)
+
+
+def _log_path(root: Path) -> Path:
+    return _repo_dir(root) / "refresh.log"
+
+
 def _write_lock(
-    root: Path, *, started_at: float, pid: int = 4242, head: str = "h",
+    root: Path | None = None, *, started_at: float, pid: int = 4242, head: str = "h",
     create_time: float | None = None,
 ) -> Path:
-    out = root / "graphify-out"
-    out.mkdir(parents=True, exist_ok=True)
-    path = out / graph_auto.LOCK_NAME
+    path = _lock_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
     payload: dict = {"pid": pid, "started_at": started_at, "head": head}
+    if root is not None:
+        payload["repo"] = str(root)
     if create_time is not None:
         payload["create_time"] = create_time
     path.write_text(json.dumps(payload), encoding="utf-8")
@@ -84,15 +103,14 @@ def _own_identity() -> procinfo.ProcessIdentity:
 
 
 def _write_state(root: Path, **fields: object) -> Path:
-    out = root / "graphify-out"
-    out.mkdir(parents=True, exist_ok=True)
-    path = out / graph_auto.STATE_NAME
+    path = _repo_dir(root) / "state.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(fields), encoding="utf-8")
     return path
 
 
 def _state(root: Path) -> dict:
-    return json.loads((root / "graphify-out" / graph_auto.STATE_NAME).read_text(encoding="utf-8"))
+    return json.loads((_repo_dir(root) / "state.json").read_text(encoding="utf-8"))
 
 
 # --- read_built_commit ----------------------------------------------------------
@@ -172,8 +190,15 @@ def test_assess_ignores_a_dirty_working_tree(tmp_path: Path) -> None:
 # --- request_refresh ---------------------------------------------------------------
 
 
-def _request(root: Path, calls: list[Path], **kwargs: object) -> graph_auto.Outcome:
-    return graph_auto.request_refresh(root, now=NOW, spawn=calls.append, **kwargs)  # type: ignore[arg-type]
+def _request(
+    root: Path, calls: list[Path], keys: list[str] | None = None, **kwargs: object
+) -> graph_auto.Outcome:
+    def spawn(spawned_root: Path, key: str) -> None:
+        calls.append(spawned_root)
+        if keys is not None:
+            keys.append(key)
+
+    return graph_auto.request_refresh(root, now=NOW, spawn=spawn, **kwargs)  # type: ignore[arg-type]
 
 
 def test_stale_graph_starts_exactly_one_refresh(tmp_path: Path) -> None:
@@ -387,7 +412,8 @@ def test_missing_graph_is_not_built_into_a_visible_output_folder(tmp_path: Path)
     outcome = _request(tmp_path, calls, allow_build=True)
     assert outcome.decision is Decision.UNAVAILABLE
     assert "not ignored" in outcome.detail
-    assert "agent-harness-enroll" in outcome.detail
+    assert "agent-harness-enroll" in outcome.detail and ".git/info/exclude" in outcome.detail
+    assert ".gitignore" not in outcome.detail
     assert calls == []
     line = graph_auto.describe(outcome, tmp_path)
     assert line is not None and " run " not in line  # the manual command skips this guard
@@ -559,14 +585,14 @@ def test_worker_success_writes_state_and_removes_the_lock(tmp_path: Path) -> Non
     seen_lock: list[bool] = []
 
     def runner(root: Path) -> None:
-        seen_lock.append((root / "graphify-out" / graph_auto.LOCK_NAME).exists())
+        seen_lock.append(_lock_path().exists())
         _graph(root, head)
 
     assert graph_auto.run_worker(tmp_path, runner=runner, now=NOW) == 0
     assert seen_lock == [True]
     state = _state(tmp_path)
     assert state["ok"] is True and state["head"] == head
-    assert not (tmp_path / "graphify-out" / graph_auto.LOCK_NAME).exists()
+    assert not _lock_path().exists()
     assert graph_auto.assess(tmp_path)[:2] == (False, "current")
 
 
@@ -582,7 +608,7 @@ def test_worker_failure_records_a_one_line_error(tmp_path: Path, exc: BaseExcept
     state = _state(tmp_path)
     assert state["ok"] is False
     assert state["error"] and "\n" not in state["error"] and len(state["error"]) <= 300
-    assert not (tmp_path / "graphify-out" / graph_auto.LOCK_NAME).exists()
+    assert not _lock_path().exists()
 
 
 def test_second_worker_backs_off_while_the_lock_is_live(tmp_path: Path) -> None:
@@ -602,14 +628,13 @@ def test_worker_takes_over_a_stale_lock(tmp_path: Path) -> None:
     ran: list[Path] = []
     assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW) == 0
     assert ran == [tmp_path]
-    out = tmp_path / "graphify-out"
-    assert not (out / graph_auto.LOCK_NAME).exists()
-    leftovers = [p.name for p in out.iterdir() if p.name.startswith(graph_auto.LOCK_NAME)]
+    assert not _lock_path().exists()
+    leftovers = [p.name for p in _sdir().iterdir() if p.name.startswith("refresh.lock")]
     assert leftovers == []  # no guard file and no moved-aside copy stays behind
 
 
-def _takeover_guard(root: Path) -> Path:
-    return root / "graphify-out" / (graph_auto.LOCK_NAME + ".takeover")
+def _takeover_guard(_root: Path) -> Path:
+    return _lock_path().with_name("refresh.lock.takeover")
 
 
 def test_a_lock_that_turns_live_during_takeover_is_never_removed(
@@ -711,7 +736,7 @@ def test_takeover_loses_when_a_rival_creates_the_lock_first(
 
 def test_worker_never_deletes_a_lock_that_is_no_longer_its_own(tmp_path: Path) -> None:
     _repo(tmp_path)
-    lock = tmp_path / "graphify-out" / graph_auto.LOCK_NAME
+    lock = _lock_path()
 
     def runner(root: Path) -> None:
         _write_lock(root, started_at=NOW + 5, pid=999, head="rival")
@@ -790,7 +815,7 @@ def test_existing_index_is_updated_in_a_filtered_child_with_a_deadline(
     assert seen["index"] == []  # never in-process
     update, child = seen["runs"]
     assert update[0][3] == "graphify" and update[0][4] == "update"
-    assert child[0][0] == sys.executable and child[0][1] == "-c"
+    assert child[0][:3] == [sys.executable, "-P", "-c"]
     assert child[0][-2:] == [str(graph_auto.HARNESS_ROOT), str(tmp_path)]
     env = child[1]["env"]
     assert "OPENAI_API_KEY" not in env and "ANTHROPIC_AUTH_TOKEN" not in env
@@ -830,7 +855,7 @@ def test_worker_records_the_index_status_and_stays_ok(tmp_path: Path) -> None:
 
 def test_worker_truncates_an_oversized_log(tmp_path: Path) -> None:
     _repo(tmp_path)
-    log_path = tmp_path / "graphify-out" / graph_auto.LOG_NAME
+    log_path = _log_path(tmp_path)
     log_path.parent.mkdir(parents=True)
     log_path.write_bytes(b"x" * (300 * 1024))
     assert graph_auto.run_worker(tmp_path, runner=lambda root: None, now=NOW) == 0
@@ -916,10 +941,12 @@ def test_spawn_posix_is_detached_in_its_own_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_popen: type[_FakePopen]
 ) -> None:
     monkeypatch.setattr(graph_auto, "_IS_WINDOWS", False)
-    graph_auto._spawn_worker(tmp_path)
+    monkeypatch.setenv("OPENAI_API_KEY", "k")
+    monkeypatch.setenv("HARNESS_GRAPH_BACKEND", "openai")
+    graph_auto._spawn_worker(tmp_path, "abc123")
     ((argv, kwargs),) = fake_popen.calls
-    assert argv[0] == sys.executable and argv[1] == "-c"
-    assert argv[3] == str(graph_auto.HARNESS_ROOT) and argv[4] == str(tmp_path)
+    assert argv[:3] == [sys.executable, "-P", "-c"]
+    assert argv[4:] == [str(graph_auto.HARNESS_ROOT), str(tmp_path), "abc123"]
     assert kwargs["stdin"] is subprocess.DEVNULL
     assert kwargs["stdout"] is subprocess.DEVNULL and kwargs["stderr"] is subprocess.DEVNULL
     assert kwargs["start_new_session"] is True
@@ -927,12 +954,26 @@ def test_spawn_posix_is_detached_in_its_own_session(
     assert "creationflags" not in kwargs
 
 
+def test_spawn_runs_in_the_state_folder_with_a_filtered_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_popen: type[_FakePopen]
+) -> None:
+    monkeypatch.setattr(graph_auto, "_IS_WINDOWS", False)
+    monkeypatch.setenv("OPENAI_API_KEY", "k")
+    monkeypatch.setenv("HARNESS_GRAPH_BACKEND", "openai")
+    graph_auto._spawn_worker(tmp_path, "abc123")
+    kwargs = fake_popen.calls[0][1]
+    assert Path(kwargs["cwd"]) == _sdir() and _sdir().is_dir()  # not inside the repository
+    env = kwargs["env"]
+    assert "OPENAI_API_KEY" not in env and "HARNESS_GRAPH_BACKEND" not in env
+    assert env["GRAPHIFY_VIZ_NODE_LIMIT"] == graph_refresh.VIZ_NODE_LIMIT
+
+
 def test_spawn_windows_uses_creation_flags_and_retries_without_breakaway(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_popen: type[_FakePopen]
 ) -> None:
     monkeypatch.setattr(graph_auto, "_IS_WINDOWS", True)
     fake_popen.fail_first_with_breakaway = True
-    graph_auto._spawn_worker(tmp_path)
+    graph_auto._spawn_worker(tmp_path, "abc123")
     assert len(fake_popen.calls) == 2
     first, second = fake_popen.calls[0][1], fake_popen.calls[1][1]
     breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
@@ -940,6 +981,92 @@ def test_spawn_windows_uses_creation_flags_and_retries_without_breakaway(
     assert not second["creationflags"] & breakaway
     assert "start_new_session" not in first
     assert second["stdin"] is subprocess.DEVNULL
+    assert "env" in second and Path(second["cwd"]) == _sdir()
+
+
+# --- state lives outside the repository; one refresh per machine ---------------------
+
+
+def test_a_refresh_writes_nothing_into_the_output_folder(tmp_path: Path) -> None:
+    head = _repo(tmp_path)
+    graph = _graph(tmp_path, STALE_BUILT)
+    calls: list[Path] = []
+    assert _request(tmp_path, calls).decision is Decision.STARTED
+    assert graph_auto.run_worker(tmp_path, runner=lambda root: None, now=NOW, key=head) == 0
+    assert sorted(p.name for p in graph.parent.iterdir()) == ["graph.json"]
+    assert _state(tmp_path)["head"] == head
+
+
+def test_another_repositorys_live_refresh_blocks_without_recording_a_request(tmp_path: Path) -> None:
+    other, mine = tmp_path / "other", tmp_path / "mine"
+    _repo(mine)
+    _graph(mine, STALE_BUILT)
+    other.mkdir()
+    _write_lock(other, started_at=NOW - 10)
+    calls: list[Path] = []
+    outcome = _request(mine, calls)
+    assert outcome.decision is Decision.BUSY
+    assert "another repository" in (graph_auto.describe(outcome, mine) or "")
+    assert calls == []
+    assert not (_repo_dir(mine) / "state.json").exists()  # no request, so no cooldown either
+
+
+def test_the_same_repositorys_live_refresh_is_running(tmp_path: Path) -> None:
+    _repo(tmp_path)
+    _graph(tmp_path, STALE_BUILT)
+    _write_lock(tmp_path, started_at=NOW - 10)
+    assert _request(tmp_path, []).decision is Decision.RUNNING
+
+
+def test_the_requester_hands_its_commit_key_to_the_worker(tmp_path: Path) -> None:
+    head = _repo(tmp_path)
+    _graph(tmp_path, STALE_BUILT)
+    keys: list[str] = []
+    assert _request(tmp_path, [], keys).decision is Decision.STARTED
+    assert keys == [head]
+
+
+def test_the_worker_uses_the_key_it_was_given_and_never_asks_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_git(_root: Path) -> str:
+        raise AssertionError("the worker must use the requester's key")
+
+    monkeypatch.setattr(graph_location, "git_head", no_git)
+    assert graph_auto.run_worker(tmp_path, runner=lambda root: None, now=NOW, key="k" * 40) == 0
+    assert _state(tmp_path)["head"] == "k" * 40
+
+
+def test_the_lock_names_the_repository_it_belongs_to(tmp_path: Path) -> None:
+    seen: list[dict] = []
+
+    def runner(_root: Path) -> None:
+        seen.append(json.loads(_lock_path().read_text(encoding="utf-8")))
+
+    assert graph_auto.run_worker(tmp_path, runner=runner, now=NOW, key="abc") == 0
+    assert seen[0]["repo"] == str(tmp_path) and seen[0]["head"] == "abc"
+
+
+def test_the_log_goes_to_the_state_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_graphify(monkeypatch)
+    monkeypatch.setattr(
+        graph_auto.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0)
+    )
+    graph_auto._run_local_refresh(tmp_path)
+    assert _log_path(tmp_path).is_file()
+    assert not (tmp_path / "graphify-out").exists()
+
+
+def test_files_tracked_under_the_output_folder_are_refused(tmp_path: Path) -> None:
+    _repo(tmp_path)
+    graph = _graph(tmp_path, STALE_BUILT)
+    _git(tmp_path, "add", "-f", str(graph))
+    _git(tmp_path, "commit", "-q", "-m", "track the graph")
+    calls: list[Path] = []
+    outcome = _request(tmp_path, calls)
+    assert outcome.decision is Decision.UNAVAILABLE
+    assert "tracks" in outcome.detail
+    assert calls == []
 
 
 # --- describe ------------------------------------------------------------------------------
@@ -985,9 +1112,13 @@ def test_describe_quotes_paths_with_spaces(tmp_path: Path) -> None:
 
 def test_main_run_and_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     ran: list[Path] = []
-    monkeypatch.setattr(graph_auto, "run_worker", lambda root, **kw: ran.append(root) or 0)
+    keys: list[object] = []
+    monkeypatch.setattr(
+        graph_auto, "run_worker", lambda root, **kw: ran.append(root) or keys.append(kw.get("key")) or 0
+    )
     assert graph_auto.main(["run", str(tmp_path)]) == 0
-    assert ran == [tmp_path]
+    assert graph_auto.main(["run", str(tmp_path), "abc123"]) == 0
+    assert ran == [tmp_path, tmp_path] and keys == [None, "abc123"]
 
     monkeypatch.setattr(
         graph_auto, "request_refresh",
@@ -1009,11 +1140,11 @@ def test_real_spawn_returns_at_once_and_the_worker_records_its_failure(tmp_path:
         pytest.skip("graphify is installed here; the worker would run a real graphify update")
     _repo(tmp_path)
     _graph(tmp_path, STALE_BUILT)
-    state_path = tmp_path / "graphify-out" / graph_auto.STATE_NAME
-    lock_path = tmp_path / "graphify-out" / graph_auto.LOCK_NAME
+    state_path = _repo_dir(tmp_path) / "state.json"
+    lock_path = _lock_path()
 
     begun = time.monotonic()
-    graph_auto._spawn_worker(tmp_path)
+    graph_auto._spawn_worker(tmp_path, graph_location.git_head(tmp_path) or "none")
     assert time.monotonic() - begun < 10
 
     deadline = time.monotonic() + 90
