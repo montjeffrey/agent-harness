@@ -542,43 +542,95 @@ def test_worker_takes_over_a_stale_lock(tmp_path: Path) -> None:
     ran: list[Path] = []
     assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW) == 0
     assert ran == [tmp_path]
-    assert not (tmp_path / "graphify-out" / graph_auto.LOCK_NAME).exists()
+    out = tmp_path / "graphify-out"
+    assert not (out / graph_auto.LOCK_NAME).exists()
+    leftovers = [p.name for p in out.iterdir() if p.name.startswith(graph_auto.LOCK_NAME)]
+    assert leftovers == []  # no guard file and no moved-aside copy stays behind
 
 
-def test_takeover_loses_when_another_worker_already_moved_the_stale_lock(
+def _takeover_guard(root: Path) -> Path:
+    return root / "graphify-out" / (graph_auto.LOCK_NAME + ".takeover")
+
+
+def test_a_lock_that_turns_live_during_takeover_is_never_removed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _repo(tmp_path)
-    _write_lock(tmp_path, started_at=NOW - graph_auto.LOCK_STALE_SECONDS - 1)
-
-    def lost_race(src: object, dst: object) -> None:
-        raise FileNotFoundError("another worker moved it first")
-
-    monkeypatch.setattr(graph_auto.os, "replace", lost_race)
-    ran: list[Path] = []
-    assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW) == 0
-    assert ran == []
-
-
-def test_takeover_loses_when_another_worker_creates_the_lock_right_after(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Both workers see a stale lock; the second moves it away and creates its
-    own before the first gets to create: the first must back off, and must not
-    delete the second's lock."""
+    """This worker judges the lock stale; before it acts, a rival finishes its
+    own takeover and holds a live lock. The rival's lock must survive, on any
+    filesystem (hard links may be unavailable)."""
     _repo(tmp_path)
     lock = _write_lock(tmp_path, started_at=NOW - graph_auto.LOCK_STALE_SECONDS - 1)
-    real_replace = os.replace
+    real_lock_info = graph_auto._lock_info
+    calls: list[Path] = []
 
-    def replace_then_rival_creates(src: object, dst: object) -> None:
-        real_replace(src, dst)
-        _write_lock(tmp_path, started_at=NOW - 1, pid=999, head="rival")
+    def stale_then_rival_takes_over(path: Path, now: float) -> dict | None:
+        calls.append(path)
+        if len(calls) == 1:
+            verdict = real_lock_info(path, now)  # the stale lock, read honestly
+            _write_lock(tmp_path, started_at=NOW - 1, pid=999, head="rival")
+            return verdict
+        return real_lock_info(path, now)
 
-    monkeypatch.setattr(graph_auto.os, "replace", replace_then_rival_creates)
+    def no_hard_links(src: object, dst: object) -> None:
+        raise OSError("hard links are not supported here")
+
+    monkeypatch.setattr(graph_auto, "_lock_info", stale_then_rival_takes_over)
+    monkeypatch.setattr(graph_auto.os, "link", no_hard_links)
     ran: list[Path] = []
     assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW) == 0
     assert ran == []
     assert json.loads(lock.read_text(encoding="utf-8"))["head"] == "rival"
+    assert not _takeover_guard(tmp_path).exists()
+
+
+def test_a_second_worker_does_not_take_over_while_another_is_taking_over(tmp_path: Path) -> None:
+    _repo(tmp_path)
+    lock = _write_lock(tmp_path, started_at=NOW - graph_auto.LOCK_STALE_SECONDS - 1)
+    guard = _takeover_guard(tmp_path)
+    guard.write_text("", encoding="utf-8")  # another worker is mid-takeover right now
+    ran: list[Path] = []
+    assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW) == 0
+    assert ran == []
+    assert lock.exists() and guard.exists()  # neither file is ours to touch
+
+
+def test_an_abandoned_takeover_guard_is_cleared_and_the_next_worker_proceeds(tmp_path: Path) -> None:
+    _repo(tmp_path)
+    _write_lock(tmp_path, started_at=NOW - graph_auto.LOCK_STALE_SECONDS - 1)
+    guard = _takeover_guard(tmp_path)
+    guard.write_text("", encoding="utf-8")
+    long_ago = time.time() - 3600  # its worker died holding it
+    os.utime(guard, (long_ago, long_ago))
+    ran: list[Path] = []
+    assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW) == 0
+    assert ran == [] and not guard.exists()  # this attempt only clears it
+    assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW) == 0
+    assert ran == [tmp_path]
+
+
+def test_takeover_loses_when_a_rival_creates_the_lock_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stale lock is gone and a rival creates its own before this worker
+    does: this worker backs off and leaves the rival's lock alone."""
+    _repo(tmp_path)
+    lock = _write_lock(tmp_path, started_at=NOW - graph_auto.LOCK_STALE_SECONDS - 1)
+    real_open = os.open
+    lock_opens: list[int] = []
+
+    def rival_wins_the_second_create(path: object, flags: int, *args: object) -> int:
+        if Path(str(path)) == lock:
+            lock_opens.append(flags)
+            if len(lock_opens) == 2:
+                _write_lock(tmp_path, started_at=NOW - 1, pid=999, head="rival")
+        return real_open(path, flags, *args)
+
+    monkeypatch.setattr(graph_auto.os, "open", rival_wins_the_second_create)
+    ran: list[Path] = []
+    assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW) == 0
+    assert ran == []
+    assert json.loads(lock.read_text(encoding="utf-8"))["head"] == "rival"
+    assert not _takeover_guard(tmp_path).exists()
 
 
 def test_worker_never_deletes_a_lock_that_is_no_longer_its_own(tmp_path: Path) -> None:
