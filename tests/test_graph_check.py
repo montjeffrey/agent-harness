@@ -3,9 +3,50 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import time
 from pathlib import Path
 
-from harness import graph_check, graph_location
+import pytest
+
+from harness import graph_auto, graph_check, graph_location, memory_store
+
+
+@pytest.fixture(autouse=True)
+def spawned(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    """Never start a real background worker; record the requests instead."""
+    monkeypatch.delenv(graph_auto.DISABLE_ENV, raising=False)
+    calls: list[Path] = []
+    monkeypatch.setattr(graph_auto, "_spawn_worker", calls.append)
+    return calls
+
+
+@pytest.fixture(autouse=True)
+def enrolled(monkeypatch: pytest.MonkeyPatch) -> set[Path]:
+    """The machine registry is never read: enrollment is whatever the test says."""
+    roots: set[Path] = set()
+    monkeypatch.setattr(memory_store, "is_enrolled", lambda root: Path(root).resolve() in roots)
+    return roots
+
+
+def _git(cwd: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True, timeout=30,
+    )
+    return result.stdout.strip()
+
+
+def _repo(root: Path) -> str:
+    root.mkdir(parents=True, exist_ok=True)
+    _git(root, "init", "-q")
+    (root / "app.py").write_text("print('hi')\n", encoding="utf-8")
+    _git(root, "add", "app.py")
+    _git(root, "commit", "-q", "-m", "init")
+    exclude = root / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    exclude.write_text("graphify-out/\n", encoding="utf-8")
+    return _git(root, "rev-parse", "HEAD")
 
 
 def _write_graph(root: Path, built_at: str | None = None) -> Path:
@@ -48,6 +89,7 @@ def test_fresh_graph_is_silent(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_stale_graph_reports_refresh(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv(graph_auto.DISABLE_ENV, "0")  # the manual wording applies only when auto-refresh is off
     _write_graph(tmp_path, built_at="dead" + "b" * 36)
     monkeypatch.setattr(graph_location, "git_head", lambda _root: "f" * 40)
     monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: False)
@@ -112,3 +154,122 @@ def test_dirty_takes_precedence_over_fresh_commit_match(tmp_path: Path, monkeypa
     monkeypatch.setattr(graph_location, "git_head", lambda _root: head)
     monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: True)
     assert graph_check.check(tmp_path) is not None
+
+
+# --- automatic background refresh -------------------------------------------------
+
+
+def test_stale_graph_starts_a_background_refresh(tmp_path: Path, spawned: list[Path]) -> None:
+    head = _repo(tmp_path)
+    _write_graph(tmp_path, built_at="d" * 40)
+    message = graph_check.check(tmp_path)
+    assert message is not None
+    assert "started in the background" in message
+    assert "no model call" in message
+    assert ("d" * 12) in message and head[:12] in message
+    assert spawned == [tmp_path]
+
+
+def test_stale_and_dirty_still_reports_the_refresh_not_the_dirty_message(
+    tmp_path: Path, spawned: list[Path]
+) -> None:
+    _repo(tmp_path)
+    _write_graph(tmp_path, built_at="d" * 40)
+    (tmp_path / "app.py").write_text("print('edited')\n", encoding="utf-8")
+    message = graph_check.check(tmp_path)
+    assert message is not None
+    assert "started in the background" in message
+    assert "uncommitted changes" not in message
+    assert spawned == [tmp_path]
+
+
+def test_running_refresh_is_reported_without_a_second_spawn(
+    tmp_path: Path, spawned: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo(tmp_path)
+    graph = _write_graph(tmp_path, built_at="d" * 40)
+    lock = graph.parent / graph_auto.LOCK_NAME
+    lock.write_text(json.dumps({"pid": 1, "started_at": time.time(), "head": "h"}), encoding="utf-8")
+    monkeypatch.setattr(graph_auto, "_pid_alive", lambda pid: True)
+    message = graph_check.check(tmp_path)
+    assert message is not None
+    assert "already running" in message
+    assert spawned == []
+
+
+def test_failed_refresh_for_this_commit_reports_cooldown_and_the_manual_command(
+    tmp_path: Path, spawned: list[Path]
+) -> None:
+    head = _repo(tmp_path)
+    graph = _write_graph(tmp_path, built_at="d" * 40)
+    (graph.parent / graph_auto.STATE_NAME).write_text(
+        json.dumps({"head": head, "ok": False, "error": "graphify update failed (exit 2)",
+                    "started_at": time.time() - 60, "finished_at": time.time() - 30, "seconds": 30}),
+        encoding="utf-8",
+    )
+    message = graph_check.check(tmp_path)
+    assert message is not None
+    assert "graphify update failed (exit 2)" in message
+    assert "graph_auto.py" in message and " run " in message
+    assert spawned == []
+
+
+def test_env_switch_restores_the_manual_stale_message(
+    tmp_path: Path, spawned: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _repo(tmp_path)
+    _write_graph(tmp_path, built_at="d" * 40)
+    monkeypatch.setenv(graph_auto.DISABLE_ENV, "0")
+    message = graph_check.check(tmp_path)
+    assert message is not None
+    assert "STALE" in message and "graph_refresh.py" in message
+    assert spawned == []
+
+
+def test_missing_graph_in_an_unenrolled_repo_gives_the_local_build_command(
+    tmp_path: Path, spawned: list[Path]
+) -> None:
+    _repo(tmp_path)
+    message = graph_check.check(tmp_path)
+    assert message is not None
+    assert "graph_auto.py" in message and " run " in message
+    assert "LLM backend" not in message
+    assert "--full" in message  # only as the optional model-backed pass
+    assert spawned == []
+
+
+def test_user_scope_stays_silent_for_a_missing_graph_in_an_unenrolled_repo(
+    tmp_path: Path, spawned: list[Path]
+) -> None:
+    _repo(tmp_path)
+    assert graph_check.check(tmp_path, user_scope=True) is None
+    assert spawned == []
+
+
+def test_user_scope_stays_silent_outside_a_repository(tmp_path: Path) -> None:
+    assert graph_check.check(tmp_path, user_scope=True) is None
+
+
+def test_missing_graph_in_an_enrolled_repo_starts_a_build(
+    tmp_path: Path, spawned: list[Path], enrolled: set[Path]
+) -> None:
+    _repo(tmp_path)
+    enrolled.add(tmp_path.resolve())
+    message = graph_check.check(tmp_path)
+    assert message is not None
+    assert "No code graph yet" in message and "background" in message
+    assert spawned == [tmp_path]
+
+
+def test_linked_worktree_of_a_graphed_repo_gets_its_own_graph(
+    tmp_path: Path, spawned: list[Path]
+) -> None:
+    primary = tmp_path / "primary"
+    _repo(primary)
+    _write_graph(primary, built_at=_git(primary, "rev-parse", "HEAD"))
+    worktree = tmp_path / "wt"
+    _git(primary, "worktree", "add", "-q", str(worktree), "-b", "side")
+    message = graph_check.check(worktree)
+    assert message is not None
+    assert "worktree" in message and "background" in message
+    assert spawned == [worktree]
