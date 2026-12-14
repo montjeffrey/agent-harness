@@ -192,7 +192,7 @@ def test_stale_graph_starts_a_background_refresh(
     message = graph_check.check(tmp_path)
     assert message is not None
     assert "started in the background" in message
-    assert "no model call" in message
+    assert "no hosted model is called and no API key is passed on" in message
     assert ("d" * 12) in message and head[:12] in message
     assert spawned == [tmp_path]
 
@@ -561,6 +561,42 @@ def test_a_real_linked_worktree_uses_the_primary_graph(
     _git(primary, "worktree", "add", "-q", str(worktree), "-b", "side")
     message = graph_check.check(worktree)
     assert message is not None and str(graph) in message and "linked worktree" in message
+    assert spawned == []
+
+
+def test_a_repeat_of_an_unchanged_graph_is_silent_after_it_was_said_once(
+    tmp_path: Path, spawned: list[Path], enrolled: set[Path]
+) -> None:
+    head = _repo(tmp_path)
+    enrolled.add(tmp_path.resolve())
+    _write_graph(tmp_path, built_at="d" * 40)
+    state = Path.home() / ".agent-harness" / "graph-auto" / memory_store.project_id_for(tmp_path) / "state.json"
+    state.parent.mkdir(parents=True)
+    state.write_text(
+        json.dumps({"head": head, "ok": True, "started_at": time.time() - 500, "finished_at": time.time() - 400}),
+        encoding="utf-8",
+    )
+    first = graph_check.check(tmp_path)
+    assert first is not None and "already ran" in first
+    assert graph_check.check(tmp_path) is None
+    assert graph_check.check(tmp_path, user_scope=True) is None
+    assert spawned == []
+
+
+def test_another_repositorys_running_refresh_is_reported_and_nothing_starts(
+    tmp_path: Path, spawned: list[Path], enrolled: set[Path]
+) -> None:
+    _repo(tmp_path)
+    enrolled.add(tmp_path.resolve())
+    _write_graph(tmp_path, built_at="d" * 40)
+    lock = Path.home() / ".agent-harness" / "graph-auto" / "refresh.lock"
+    lock.parent.mkdir(parents=True)
+    lock.write_text(
+        json.dumps({"pid": 1, "started_at": time.time(), "head": "h", "repo": str(tmp_path / "elsewhere")}),
+        encoding="utf-8",
+    )
+    message = graph_check.check(tmp_path)
+    assert message is not None and "another repository" in message and "later session start" in message
     assert spawned == []
 
 
