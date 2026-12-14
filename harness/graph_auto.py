@@ -5,41 +5,47 @@ at a different commit than HEAD (or is corrupt, or is missing in a repository
 that may build one), this module starts ONE detached background worker that
 runs `graphify update` -- the AST-only pass -- and records what happened.
 
+Off by default. `python graph_auto.py enable` (or `AGENT_HARNESS_GRAPH_AUTO=1`)
+switches it on for this machine; `disable` (or `AGENT_HARNESS_GRAPH_AUTO=0`)
+switches it off again; `status` says which and why.
+
 Guarantees:
 
 * **Never blocks.** `request_refresh` does a few git calls and one process
   spawn; the work happens in the detached worker. It never raises.
-* **Never calls a model.** The worker runs only `update`, never `extract` or
-  `label`, never passes `--backend`, never reads the user config's
-  `key_command`, and hands graphify an environment without
-  `HARNESS_GRAPH_BACKEND` or any credential-looking variable
-  (`local_only_env`). A semantic index is updated only when one exists, in a
-  child process with a deadline.
-* **Consent is the caller's job, safety is ours.** `request_refresh` refuses
-  (Decision.UNAVAILABLE) unless `graphify-out/` is git-ignored and neither it
-  nor its graph.json is a symlink.
-* **One at a time.** A lock file in `graphify-out/` is created with
-  `O_EXCL`; a lock is live while it is younger than `LOCK_STALE_SECONDS` and
-  its process still exists. A stale lock is replaced only under a second
-  guard file and is never moved. A failed attempt is not repeated for the
+* **No hosted model, no API key.** The worker runs only `update`, never
+  `extract` or `label`, never passes `--backend`, never reads the user config's
+  `key_command`, and runs in an environment without `HARNESS_GRAPH_BACKEND` or
+  any variable whose NAME looks like a credential (`local_only_env`). If a
+  semantic index already exists, its update runs in a child process with a
+  deadline and may load or download a local embedding model.
+* **Primary checkouts only.** A linked worktree is never refreshed or built;
+  it uses its primary checkout's graph. Consent is the caller's job (the
+  machine registry), safety is ours: `request_refresh` refuses
+  (Decision.UNAVAILABLE) unless `graphify-out/` is git-ignored, holds no
+  tracked file, and neither it nor its graph.json is a symlink.
+* **One at a time, per machine.** `refresh.lock` in the state folder is created
+  with `O_EXCL` and names its worker's process and repository. A lock is live
+  while its owner is alive (up to `LOCK_HARD_CAP_SECONDS`), or, when that
+  cannot be told, while it is younger than `LOCK_STALE_SECONDS`. A stale lock
+  is replaced only under a second guard file and is never moved. A request
+  that finds another repository's refresh running does nothing and is made
+  again at a later session start. A failed attempt is not repeated for the
   same HEAD for `RETRY_AFTER_SECONDS`; a successful one is not repeated for
-  the same HEAD at all (the session is told instead).
+  the same HEAD at all (the session is told once instead).
+* **Nothing inside the repository.** State lives in `~/.agent-harness/graph-auto/`:
+  the switch, the lock, and per repository `<project-id>/state.json` and
+  `<project-id>/refresh.log`. The worker runs from that folder, so it holds no
+  handle inside a worktree.
 * **Degrades to a message.** Missing graphify, a spawn failure or an output
   folder git does not ignore each become one explanatory line, never an
   exception.
 * **Independent of the working tree.** Uncommitted edits neither trigger nor
   suppress a refresh; only the commit gap does.
 
-Off by default. `python graph_auto.py enable` (or `AGENT_HARNESS_GRAPH_AUTO=1`)
-switches it on for this machine; `disable` (or `AGENT_HARNESS_GRAPH_AUTO=0`)
-switches it off again; `status` says which and why.
-
-State lives outside every repository, in `~/.agent-harness/graph-auto/`: the
-machine-wide `refresh.lock`, and per repository `<project-id>/state.json` (last
-attempt) and `<project-id>/refresh.log` (graphify's output).
-
-Usage (the worker and a manual retry):
-    python graph_auto.py run <repo-root>
+Usage:
+    python graph_auto.py enable | disable | status
+    python graph_auto.py run <repo-root>        # the worker; also a manual retry
     python graph_auto.py request <repo-root>
 """
 
@@ -59,7 +65,14 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
-from harness import atomicwrite, graph_location, graph_refresh, memory_store, pathsafe, procinfo
+from harness import (
+    atomicwrite,
+    graph_location,
+    graph_refresh,
+    memory_store,
+    pathsafe,
+    procinfo,
+)
 
 log = logging.getLogger(__name__)
 
@@ -74,6 +87,7 @@ LOG_NAME = "refresh.log"
 
 WORKER_TIMEOUT_SECONDS = 1800
 LOCK_STALE_SECONDS = WORKER_TIMEOUT_SECONDS + 300
+LOCK_HARD_CAP_SECONDS = 4 * WORKER_TIMEOUT_SECONDS
 RETRY_AFTER_SECONDS = 3600
 SPAWN_GRACE_SECONDS = 60
 LOG_MAX_BYTES = 256 * 1024
@@ -88,6 +102,7 @@ _BUILT_RE = re.compile(r'"built_at_commit"\s*:\s*"([0-9a-fA-F]{7,64})"')
 _ERROR_MAX_CHARS = 300
 _GIT_TIMEOUT_SECONDS = 10
 _UNPARSEABLE_LOCK_GRACE_SECONDS = 30
+_FUTURE_SLACK_SECONDS = 60
 TAKEOVER_SUFFIX = ".takeover"
 _TAKEOVER_ABANDONED_SECONDS = 30
 
@@ -99,11 +114,14 @@ _BOOTSTRAP = (
     "raise SystemExit(graph_auto.main(['run', sys.argv[2], sys.argv[3]]))"
 )
 # The semantic-index update runs in its own child so it can have a deadline
-# and the filtered environment (it may download an embedding model).
+# and the filtered environment (it may download an embedding model). Unlike
+# `graph_refresh.update_semantic_index`, which swallows its own failures, an
+# error here ends the child with a non-zero exit so the status is truthful.
 _INDEX_BOOTSTRAP = (
     "import sys; sys.path.insert(0, sys.argv[1]); "
-    "from pathlib import Path; from harness import graph_refresh; "
-    "graph_refresh.update_semantic_index(Path(sys.argv[2]))"
+    "import json; from pathlib import Path; from harness import graph_index, graph_location; "
+    "p = Path(sys.argv[2]) / graph_location.GRAPH_RELATIVE_PATH; "
+    "graph_index.update_index(json.loads(p.read_text(encoding='utf-8')), graph_index.index_path_for(p))"
 )
 _SECRET_NAME_RE = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL", re.IGNORECASE)
 
@@ -113,6 +131,7 @@ class Decision(str, Enum):
     RUNNING = "running"
     COOLDOWN = "cooldown"
     BUSY = "busy"
+    SETTLED = "settled"
     NOT_NEEDED = "not_needed"
     DISABLED = "disabled"
     UNAVAILABLE = "unavailable"
@@ -266,38 +285,48 @@ def _read_json(path: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def _process_gone(info: dict) -> bool:
-    """True only when the lock names a process identity that is affirmatively gone.
-
-    A lock without identity fields, or a probe that cannot tell, is not
-    "gone": age alone then decides.
-    """
+def _identity_of(info: dict) -> procinfo.ProcessIdentity | None:
+    """The owner process a lock names, or None when it records no usable identity."""
     pid, created = info.get("pid"), info.get("create_time")
-    if not isinstance(pid, int) or not isinstance(created, (int, float)):
-        return False
+    if not isinstance(pid, int) or isinstance(pid, bool) or not _is_number(created):
+        return None
     exe = info.get("exe")
-    identity = procinfo.ProcessIdentity(pid, float(created), exe if isinstance(exe, str) else None)
-    return procinfo.process_state(identity) == "gone"
+    return procinfo.ProcessIdentity(pid, float(created), exe if isinstance(exe, str) else None)
 
 
 def _lock_info(lock_path: Path, now: float) -> dict | None:
-    """The lock's content when it is live, else None (absent or stale)."""
+    """The lock's content when it is live, else None (absent or stale).
+
+    With an owner identity the process decides: gone is stale at once, alive is
+    live up to `LOCK_HARD_CAP_SECONDS`, and "cannot tell" falls back to age.
+    Age alone: live while `started_at` is at most `LOCK_STALE_SECONDS` ago and
+    not more than a minute in the future.
+    """
     if not lock_path.exists():
         return None
     info = _read_json(lock_path)
     if info is None:
-        # Mid-write or damaged: give a just-created lock a moment, then drop it.
+        # Mid-write or damaged: live only while the file's own time is recent
+        # (a future-dated file counts as old), then dropped.
         try:
-            age = now - lock_path.stat().st_mtime
+            file_age = time.time() - lock_path.stat().st_mtime
         except OSError:
             return None
-        return {} if age < _UNPARSEABLE_LOCK_GRACE_SECONDS else None
+        return {} if abs(file_age) < _UNPARSEABLE_LOCK_GRACE_SECONDS else None
     started = info.get("started_at")
-    if not isinstance(started, (int, float)) or now - started >= LOCK_STALE_SECONDS:
+    if not _is_number(started):
         return None
-    if _process_gone(info):
+    age = now - started
+    if age < -_FUTURE_SLACK_SECONDS:
         return None
-    return info
+    identity = _identity_of(info)
+    if identity is not None:
+        state = procinfo.process_state(identity)
+        if state == "gone":
+            return None
+        if state == "alive":
+            return info if age < LOCK_HARD_CAP_SECONDS else None
+    return info if age < LOCK_STALE_SECONDS else None
 
 
 def _output_ignored(repo_root: Path) -> bool:
@@ -326,7 +355,9 @@ def _held(state: dict | None, key: str, reason: str, now: float) -> Outcome | No
     """Whether the recorded attempt for this HEAD still blocks a new spawn.
 
     Every comparison is `0 <= age < window`: a timestamp in the future (clock
-    set back, a copied folder) never counts as a recent attempt.
+    set back, a copied folder) never counts as a recent attempt. A request
+    that no worker ever recorded a start for blocks only for the spawn grace,
+    then is simply made again: nothing is reported as failed.
     """
     if state is None or state.get("head") != key:
         return None
@@ -341,13 +372,14 @@ def _held(state: dict | None, key: str, reason: str, now: float) -> Outcome | No
         if 0 <= now - finished < RETRY_AFTER_SECONDS:
             return Outcome(Decision.COOLDOWN, str(state.get("error") or "unknown error"))
         return None
-    begun = state.get("started_at") if _is_number(state.get("started_at")) else state.get("requested_at")
+    started = state.get("started_at")
+    begun = started if _is_number(started) else state.get("requested_at")
     if not _is_number(begun):
         return None
     age = now - begun
     if 0 <= age < SPAWN_GRACE_SECONDS:
         return Outcome(Decision.RUNNING, "starting")
-    if 0 <= age < RETRY_AFTER_SECONDS:
+    if _is_number(started) and 0 <= age < RETRY_AFTER_SECONDS:
         return Outcome(Decision.COOLDOWN, "the last refresh did not finish")
     return None
 
@@ -368,17 +400,38 @@ def _refusal(repo_root: Path) -> str | None:
     return None
 
 
-def _record_request(folder: Path, key: str, now: float) -> None:
-    """Note that a worker was just spawned, unless it already recorded its start."""
-    path = folder / STATE_NAME
-    existing = _read_json(path)
-    if existing is not None and existing.get("head") == key and _is_number(existing.get("started_at")):
-        return
+def _record_request(folder: Path, key: str, now: float) -> bool:
+    """Note, before the worker starts, that one is about to be. False when it could not be written."""
     try:
         folder.mkdir(parents=True, exist_ok=True)
-        _write_state(path, {"head": key, "requested_at": now})
+        _write_state(folder / STATE_NAME, {"head": key, "requested_at": now})
     except OSError as exc:
         log.warning("could not record the refresh request: %s", exc)
+        return False
+    return True
+
+
+def _restore_state(folder: Path, previous: dict | None) -> None:
+    """Put back the record that was there before a request that never started a worker."""
+    path = folder / STATE_NAME
+    try:
+        if previous is None:
+            path.unlink(missing_ok=True)
+        else:
+            _write_state(path, previous)
+    except OSError as exc:
+        log.warning("could not restore the refresh state: %s", exc)
+
+
+def _settled(folder: Path, state: dict, held: Outcome, built: str | None, head: str | None) -> Outcome:
+    """A refresh that succeeded but left the graph behind: say so once per commit, then stay quiet."""
+    if state.get("reported") is True:
+        return Outcome(Decision.SETTLED, held.detail, built, head)
+    try:
+        _write_state(folder / STATE_NAME, {**state, "reported": True})
+    except OSError as exc:
+        log.warning("could not mark the refresh as reported: %s", exc)
+    return Outcome(held.decision, held.detail, built, head)
 
 
 def request_refresh(
@@ -422,15 +475,21 @@ def _request_refresh(
             return Outcome(Decision.RUNNING, _since(lock.get("started_at")), built, head)
         return Outcome(Decision.BUSY, "another repository's graph refresh is running", built, head)
     folder = repo_state_dir(repo_root)
-    held = _held(_read_json(folder / STATE_NAME), key, reason, current)
+    state = _read_json(folder / STATE_NAME)
+    held = _held(state, key, reason, current)
     if held is not None:
+        if state is not None and state.get("ok") is True:
+            return _settled(folder, state, held, built, head)
         return Outcome(held.decision, held.detail, built, head)
 
+    # Recorded first, so a worker that starts at once finds the request and
+    # writes its own record after it, never before.
+    _record_request(folder, key, current)
     try:
         (spawn or _spawn_worker)(repo_root, key)
     except OSError as exc:
+        _restore_state(folder, state)
         return Outcome(Decision.UNAVAILABLE, f"could not start the background refresh: {exc}", built, head)
-    _record_request(folder, key, current)
     return Outcome(Decision.STARTED, reason, built, head)
 
 
@@ -567,25 +626,41 @@ def _create_lock(lock_path: Path, key: str, now: float, repo_root: Path) -> bool
     return True
 
 
+def _file_stat(path: Path) -> os.stat_result | None:
+    try:
+        return path.stat()
+    except OSError:
+        return None
+
+
+def _clear_abandoned_guard(guard: Path) -> None:
+    """Remove a takeover guard whose worker died, never one another worker just made.
+
+    Abandoned means its file time is at least `_TAKEOVER_ABANDONED_SECONDS` away
+    from now in either direction (a clock set back or a restored folder can
+    date a guard in the future). The guard is looked at twice and removed only
+    when both looks saw the same file, so one replaced in between survives.
+    """
+    first = _file_stat(guard)
+    if first is None or abs(time.time() - first.st_mtime) < _TAKEOVER_ABANDONED_SECONDS:
+        return
+    second = _file_stat(guard)
+    if second is None or (second.st_mtime_ns, second.st_size) != (first.st_mtime_ns, first.st_size):
+        return
+    with contextlib.suppress(OSError):
+        guard.unlink()
+
+
 def _hold_takeover(guard: Path) -> bool:
     """Create the takeover guard exclusively.
 
-    A guard left by a worker that died is removed here, and this attempt still
-    backs off: the next one proceeds. Its age is real file time, not `now`. A
-    guard dated well in the future (clock set back, folder restored) counts as
-    abandoned too, so it cannot block takeovers for good.
+    A guard left by a worker that died is cleared here, and this attempt still
+    backs off: the next one proceeds.
     """
     try:
         os.close(os.open(guard, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
     except FileExistsError:
-        try:
-            age = time.time() - guard.stat().st_mtime
-        except OSError:
-            return False
-        abandoned = abs(age) >= _TAKEOVER_ABANDONED_SECONDS
-        if abandoned:
-            with contextlib.suppress(OSError):
-                guard.unlink()
+        _clear_abandoned_guard(guard)
         return False
     return True
 
@@ -705,20 +780,21 @@ def describe(outcome: Outcome, repo_root: Path) -> str | None:
     prefix = "[agent-harness] "
     decision = outcome.decision
     if decision is Decision.STARTED:
+        local = "no hosted model is called and no API key is passed on"
         if outcome.detail == "invalid":
             return (
-                f"{prefix}Code graph is INVALID (corrupt or truncated). A local rebuild was started in the "
-                "background (no model call); graph tools work once it finishes."
+                f"{prefix}Code graph is INVALID (corrupt or truncated). A local rebuild was started in "
+                f"the background ({local}); graph tools work once it finishes."
             )
         if outcome.built is None:
             return (
                 f"{prefix}No code graph yet. A local build was started in the background "
-                "(no model call); graph tools will work once it finishes."
+                f"({local}); graph tools will work once it finishes."
             )
         return (
             f"{prefix}Code graph was built at {outcome.built[:12]}, HEAD is "
             f"{(outcome.head or '?')[:12]}. A local refresh was started in the background "
-            "(no model call); graph tools answer from the older graph until it finishes."
+            f"({local}); graph tools answer from the older graph until it finishes."
         )
     if decision is Decision.RUNNING:
         return f"{prefix}Code graph is out of date; a background refresh is already running ({outcome.detail})."

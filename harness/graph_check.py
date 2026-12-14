@@ -3,16 +3,23 @@
 Claude Code runs this at session start with hook JSON on stdin ({"cwd": ...}).
 Anything printed to stdout is injected into the agent's context.
 
-When the graph was built at a different commit than HEAD, is corrupt, or is
-missing, this starts ONE detached background refresh (`harness.graph_auto`)
-and tells the session in a single line -- but only in a repository this
-machine enrolled, or a linked worktree of one, and only when `graphify-out/`
-is git-ignored. Consent comes from the machine registry, never from the
-repository, so the hook can be installed for every project without side
-effects. The refresh is `graphify update` only: AST-based, local, no model
-call, and credential-looking variables are removed from its environment. It
-never blocks the session, runs one at a time, and backs off after a failure. Set AGENT_HARNESS_GRAPH_AUTO=0 to turn it off; the hook then only
-reports, with the exact manual command.
+By default this only reports: when the graph is missing, stale, dirty, invalid
+or of unverifiable git state, it says so and names the manual command.
+
+When this machine has switched automatic refresh on (`python graph_auto.py
+enable`, or `AGENT_HARNESS_GRAPH_AUTO=1`), a stale, corrupt or missing graph in
+a primary checkout that this machine enrolled instead starts ONE detached
+background refresh (`harness.graph_auto`) and the session is told in a single
+line -- but only when `graphify-out/` is git-ignored and holds no tracked file.
+Linked worktrees never build a graph of their own: the session is pointed at
+the primary checkout's graph, and a stale or missing one is refreshed for the
+primary. Consent comes from the machine registry, never from the repository, so
+the hook can be installed for every project without side effects. The refresh
+is `graphify update` only: AST-based and local; no hosted model is called and
+no API key is passed on (variables whose names look like credentials are
+removed from its environment). It never blocks the session, runs one at a time
+on the machine, and backs off after a failure. With the switch off the hook
+does no more than it always did: one environment read and one file check.
 
 `--user-scope` (for a hook installed once for all projects): a repository that
 has no graph and is not eligible for an automatic build prints nothing.
@@ -39,7 +46,7 @@ from harness.graph_refresh import _quote_for_display
 
 HARNESS_ROOT = Path(__file__).resolve().parent.parent
 
-_REPORTED = (Decision.STARTED, Decision.RUNNING, Decision.COOLDOWN, Decision.UNAVAILABLE)
+_REPORTED = (Decision.STARTED, Decision.RUNNING, Decision.BUSY, Decision.COOLDOWN, Decision.UNAVAILABLE)
 
 
 def find_graph(start: Path) -> Path | None:
@@ -61,7 +68,9 @@ def _may_refresh(root: Path) -> bool:
 
 
 def _requested(outcome: graph_auto.Outcome, root: Path) -> str | None:
-    """The session line for a request's outcome, or None when it has nothing to say."""
+    """The session line for a request's outcome; "" when it was said before; None when there is none."""
+    if outcome.decision is Decision.SETTLED:
+        return ""
     if outcome.decision in _REPORTED:
         return graph_auto.describe(outcome, root)
     return None
@@ -78,7 +87,7 @@ def _linked_worktree(primary: Path, user_scope: bool) -> str | None:
         "the primary checkout's graph is used. "
     )
     reported = _requested(graph_auto.request_refresh(primary, allow_build=True), primary)
-    if reported is not None:
+    if reported:
         return lead + reported.removeprefix(_PREFIX)
     graph = primary / graph_location.GRAPH_RELATIVE_PATH
     if user_scope or not graph.exists():
@@ -102,7 +111,7 @@ def _missing_graph(cwd: Path, user_scope: bool) -> str | None:
         elif _may_refresh(repo):
             reported = _requested(graph_auto.request_refresh(repo, allow_build=True), repo)
             if reported is not None:
-                return reported
+                return reported or None
     if user_scope:
         return None
     target = repo or cwd
@@ -196,7 +205,7 @@ def check(cwd: Path, *, user_scope: bool = False) -> str | None:
     if _may_refresh(repo_root):
         reported = _requested(graph_auto.request_refresh(repo_root), repo_root)
         if reported is not None:
-            return reported
+            return reported or None
     return _health_message(graph_path, repo_root)
 
 
