@@ -1087,6 +1087,120 @@ def test_checkout_kind_needs_the_primary_to_list_the_worktree_back(tmp_path: Pat
     assert kind == "linked" and found is not None and found.resolve() == primary.resolve()
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"gitdir: a\x00b/.git/worktrees/x\n",
+        b"gitdir: //nohost.invalid/share/r/.git/worktrees/x\n",
+        b"gitdir: \\\\nohost.invalid\\share\\r\\.git\\worktrees\\x\n",
+    ],
+    ids=["nul-byte", "network-path", "network-path-backslashes"],
+)
+def test_checkout_kind_never_follows_a_malformed_or_network_gitdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: bytes
+) -> None:
+    """Session start must not stall on, or send sign-in data to, a host a folder names."""
+    folder = tmp_path / "x"
+    folder.mkdir()
+    (folder / ".git").write_bytes(content)
+    reads: list[Path] = []
+    real = graph_auto._read_small
+
+    def spy(path: Path) -> str | None:
+        reads.append(Path(path))
+        return real(path)
+
+    monkeypatch.setattr(graph_auto, "_read_small", spy)
+    assert graph_auto.checkout_kind(folder) == ("other", None)
+    assert reads == [folder / ".git"]  # nothing the gitfile names was opened
+
+
+def test_checkout_kind_is_other_when_dot_git_is_neither_a_folder_nor_a_regular_file(tmp_path: Path) -> None:
+    assert graph_auto._read_small(tmp_path) is None  # a folder is not read as a gitfile
+    assert graph_auto._read_small(tmp_path / "absent") is None
+
+
+def test_a_relative_repository_path_is_resolved_before_the_worker_is_told(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The worker runs from another folder: `.` there would be the wrong place."""
+    _repo(tmp_path)
+    _graph(tmp_path, STALE_BUILT)
+    monkeypatch.chdir(tmp_path)
+    calls: list[Path] = []
+    assert _request(Path("."), calls).decision is Decision.STARTED
+    assert calls == [tmp_path.resolve()]
+
+    seen: list[Path] = []
+    monkeypatch.setattr(graph_auto, "run_worker", lambda root, **_k: seen.append(root) or 0)
+    assert graph_auto.main(["run", "."]) == 0
+    assert seen == [tmp_path.resolve()]
+
+
+def test_no_home_folder_means_off_not_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(AUTO_ENV, raising=False)
+
+    def no_home(cls: type) -> Path:  # noqa: ARG001
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(graph_auto.Path, "home", classmethod(no_home))
+    assert graph_auto.switch_status()[0] is False
+    assert graph_auto.enabled() is False
+
+
+def test_a_worker_that_never_starts_is_reported_after_three_attempts(tmp_path: Path) -> None:
+    """A worker killed before it records anything must not be respawned every minute for ever."""
+    _repo(tmp_path)
+    _graph(tmp_path, STALE_BUILT)
+    calls: list[Path] = []
+
+    def ask(at: float) -> graph_auto.Outcome:
+        return graph_auto.request_refresh(tmp_path, now=at, spawn=lambda root, _key: calls.append(root))
+
+    step = graph_auto.SPAWN_GRACE_SECONDS + 1
+    for attempt in range(3):
+        assert ask(NOW + attempt * step).decision is Decision.STARTED
+    fourth = ask(NOW + 3 * step)
+    assert fourth.decision is Decision.COOLDOWN and "did not start" in fourth.detail
+    assert len(calls) == 3
+    assert ask(NOW + 3 * step + graph_auto.RETRY_AFTER_SECONDS + 1).decision is Decision.STARTED
+    assert len(calls) == 4
+
+
+def test_one_runs_output_cannot_grow_the_log_without_bound(tmp_path: Path) -> None:
+    _repo(tmp_path)
+
+    def noisy(root: Path) -> str:
+        with _log_path(root).open("ab") as fh:
+            fh.write(b"x" * (graph_auto.LOG_MAX_BYTES * 2) + b"THE-END\n")
+        return "skipped"
+
+    assert graph_auto.run_worker(tmp_path, runner=noisy, now=NOW, key="k") == 0
+    data = _log_path(tmp_path).read_bytes()
+    assert len(data) <= graph_auto.LOG_MAX_BYTES and data.endswith(b"THE-END\n")
+
+
+def test_local_only_env_drops_tokens_passwords_and_service_addresses_under_other_names() -> None:
+    dropped = {
+        "GH_PAT": "a", "DB_PASS": "b", "PROXY_AUTH": "c", "DATABASE_URL": "postgres://u:p@h/d",
+        "OPENAI_BASE_URL": "https://example.invalid", "SENTRY_DSN": "d", "MYSQL_PWD": "e",
+    }
+    kept = {"PATH": "/bin", "PWD": "/work", "OLDPWD": "/", "PYTHONPATH": "/lib", "HTTPS_PROXY": "http://p:1"}
+    env = graph_auto.local_only_env({**dropped, **kept})
+    assert not [name for name in dropped if name in env]
+    for name, value in kept.items():
+        assert env[name] == value
+
+
+def test_session_lines_claim_only_what_the_filter_does(tmp_path: Path) -> None:
+    started = graph_auto.describe(graph_auto.Outcome(Decision.STARTED, built="a" * 40, head="b" * 40), tmp_path)
+    assert started is not None
+    assert "no hosted model is called" in started and "credential-named variables are not passed on" in started
+    assert "no API key is passed on" not in started
+    running = graph_auto.describe(graph_auto.Outcome(Decision.RUNNING, "since 10:00:00Z"), tmp_path)
+    assert running is not None and "missing or out of date" in running  # it may be the first build
+
+
 # --- where graphify runs, where it writes, and how many cores it takes ------------------
 
 
@@ -1368,7 +1482,7 @@ def test_the_session_lines_do_not_overclaim(tmp_path: Path) -> None:
     ):
         line = graph_auto.describe(outcome, tmp_path)
         assert line is not None
-        assert "no hosted model is called and no API key is passed on" in line
+        assert "credential-named variables are not passed on" in line
         assert "no model call" not in line
 
 
@@ -1382,7 +1496,7 @@ def test_describe_each_decision(tmp_path: Path) -> None:
     )
     assert started is not None and started.startswith("[agent-harness] ")
     assert built[:12] in started and head[:12] in started and "background" in started
-    assert "no hosted model is called and no API key is passed on" in started
+    assert "credential-named variables are not passed on" in started
 
     built_new = graph_auto.describe(graph_auto.Outcome(Decision.STARTED, head=head), tmp_path)
     assert built_new is not None and built_new.startswith("[agent-harness] No code graph yet")
