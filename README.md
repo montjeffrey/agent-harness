@@ -22,9 +22,10 @@ portable capabilities inside any project:
    blocks direct reads of `graph.json` and redirects to the query CLI, plus
    guidance baked into the instruction block.
 6. **Self-healing graph checks** -- a SessionStart hook (Claude Code) that
-   detects a stale graph at the start of every session and, in repositories
-   enrolled on this machine, starts a local background refresh itself and
-   tells the session in one line (elsewhere it reports the manual command).
+   detects a stale graph at the start of every session and reports the manual
+   command. Once you switch automatic refresh on for the machine, repositories
+   enrolled on it get a local background refresh instead, and the session is
+   told in one line.
 
 This project only *generalizes* tooling -- it does not replace project-specific
 CI, git hooks, or CRM/business logic. Install it into any repo with one
@@ -308,31 +309,37 @@ consent), and only when `graphify-out/` is git-ignored (enrolment lists it in
 `.git/info/exclude`), holds no file git tracks, and is not a symbolic link.
 A linked git worktree never builds a graph of its own: the session is pointed
 at the primary checkout's graph, and a stale or missing one is refreshed for
-the primary. Only one refresh runs on the machine at a time; if another
+the primary. That graph describes the primary checkout's commit, not the
+worktree's branch. Only one refresh runs on the machine at a time; if another
 repository's refresh is running, the session is told and this repository is
-requested again at a later session start.
+requested again at its next session start, so a repository whose sessions only
+ever start during another's long refresh keeps waiting.
 
 A refresh starts when the graph was built at a different commit than HEAD, is
 corrupt, or is missing; uncommitted edits neither trigger nor suppress it. It
-starts one detached background `graphify update`, which is an AST pass that
-takes minutes on a large repository, and tells the session in one line. No
-hosted model is called and no API key is passed on: variables whose names look
-like credentials (key, token, secret, password) are removed from the worker's
-environment, even when a backend is configured. If a semantic index already
-exists, its update may load or download a local embedding model. Community
-names from an earlier model-backed `label` pass may revert to placeholders
-until the next manual refresh.
+starts one detached background `graphify update` and tells the session in one
+line. That is an AST pass with no hosted model, but it is not always cheap: on
+a large repository it can take as long as a full build (several minutes), so
+it runs on half the machine's cores unless you set `GRAPHIFY_MAX_WORKERS`.
+Variables whose names look like credentials (key, token, secret, password,
+auth, service addresses) are removed from the worker's environment, even when
+a backend is configured; the filter works on names, so a secret under an
+unrelated name is still passed on. If a semantic index already exists, its
+update may load or download a local embedding model. Community names from an
+earlier model-backed `label` pass may revert to placeholders until the next
+manual refresh.
 
 After a refresh that failed or did not finish, the session is told and nothing
 retries for that commit for an hour. After one that succeeded but left the
 graph behind, the session is told once and nothing retries for that commit at
-all. A request that never produced a worker is simply made again after a
-minute. In every case you can run
-`python harness/graph_auto.py run <repo-root>` by hand. The lock, state and
-log are kept outside your repositories, in `~/.agent-harness/graph-auto/`
-(`refresh.lock`, and per repository `<project-id>/state.json` and
-`<project-id>/refresh.log`); nothing is written into `graphify-out/` except by
-graphify itself.
+all. A request that never produced a worker is made again after a minute, and
+after three in a row the session is told and it rests for an hour. In every
+case you can run `python harness/graph_auto.py run <repo-root>` by hand. The
+lock, state and log are kept outside your repositories, in
+`~/.agent-harness/graph-auto/` (`refresh.lock`, and per repository
+`<project-id>/state.json` and `<project-id>/refresh.log`). Inside a repository
+only `graphify-out/` is written: by graphify, and by the update of a semantic
+index that already exists there.
 
 For a new project, use the repairable one-command route instead of running
 individual graphify steps yourself:

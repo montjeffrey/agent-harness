@@ -15,9 +15,8 @@ Linked worktrees never build a graph of their own: the session is pointed at
 the primary checkout's graph, and a stale or missing one is refreshed for the
 primary. Consent comes from the machine registry, never from the repository, so
 the hook can be installed for every project without side effects. The refresh
-is `graphify update` only: AST-based and local; no hosted model is called and
-no API key is passed on (variables whose names look like credentials are
-removed from its environment). It never blocks the session, runs one at a time
+is `graphify update` only: AST-based and local; no hosted model is called, and
+variables whose names look like credentials are removed from its environment. It never blocks the session, runs one at a time
 on the machine, and backs off after a failure. With the switch off the hook
 does no more than it always did: one environment read and one file check.
 
@@ -92,16 +91,18 @@ def _linked_worktree(primary: Path, user_scope: bool) -> str | None:
     graph = primary / graph_location.GRAPH_RELATIVE_PATH
     if user_scope or not graph.exists():
         return None
-    built = graph_auto.read_built_commit(graph) or "an unknown commit"
+    built = graph_auto.read_built_commit(graph)
+    at = built[:12] if built else "an unknown commit"
     query = _quote_for_display(str(HARNESS_ROOT / "harness" / "graph_query.py"))
     return (
-        f"{lead}It was built at {built[:12]}; query it with: "
+        f"{lead}It was built at {at}; query it with: "
         f"python {query} --graph {_quote_for_display(str(graph))} <command> ..."
     )
 
 
 def _missing_graph(cwd: Path, user_scope: bool) -> str | None:
     repo = graph_location.find_repo_root(cwd)
+    kind = "none"
     if repo is not None:
         kind, primary = graph_auto.checkout_kind(repo)
         if kind == "linked" and primary is not None and memory_store.is_enrolled(primary):
@@ -114,6 +115,8 @@ def _missing_graph(cwd: Path, user_scope: bool) -> str | None:
                 return reported or None
     if user_scope:
         return None
+    if kind in ("linked", "other"):
+        return _manual_missing(cwd)  # no local-build command is offered for a worktree or submodule
     target = repo or cwd
     auto = _quote_for_display(str(HARNESS_ROOT / "harness" / "graph_auto.py"))
     refresh = _quote_for_display(str(HARNESS_ROOT / "harness" / "graph_refresh.py"))
@@ -121,7 +124,7 @@ def _missing_graph(cwd: Path, user_scope: bool) -> str | None:
     return (
         "[agent-harness] No code graph found for this project. Query "
         "tools (graph_query.py) will not work until one is built. Build it "
-        "locally (AST only; no hosted model is called and no API key is passed on) with:\n"
+        "locally (AST only; no hosted model is called; credential-named variables are not passed on) with:\n"
         f"  python {auto} run {target_q}\n"
         "Optional model-backed community naming: "
         f"python {refresh} {target_q} --full (needs graphify installed and a "

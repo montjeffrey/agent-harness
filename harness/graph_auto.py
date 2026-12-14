@@ -13,7 +13,7 @@ Guarantees:
 
 * **Never blocks.** `request_refresh` does a few git calls and one process
   spawn; the work happens in the detached worker. It never raises.
-* **No hosted model, no API key.** The worker runs only `update`, never
+* **No hosted model, no credentials by name.** The worker runs only `update`, never
   `extract` or `label`, never passes `--backend`, never reads the user config's
   `key_command`, and runs in an environment without `HARNESS_GRAPH_BACKEND` or
   any variable whose NAME looks like a credential (`local_only_env`). If a
@@ -33,10 +33,11 @@ Guarantees:
   again at a later session start. A failed attempt is not repeated for the
   same HEAD for `RETRY_AFTER_SECONDS`; a successful one is not repeated for
   the same HEAD at all (the session is told once instead).
-* **Nothing inside the repository.** State lives in `~/.agent-harness/graph-auto/`:
+* **No state inside the repository.** State lives in `~/.agent-harness/graph-auto/`:
   the switch, the lock, and per repository `<project-id>/state.json` and
-  `<project-id>/refresh.log`. The worker runs from that folder, so it holds no
-  handle inside a worktree.
+  `<project-id>/refresh.log`. The worker runs from that folder; only graphify
+  itself runs from the repository root, where it writes `graphify-out/`, and
+  an existing semantic index is updated in place there.
 * **Degrades to a message.** Missing graphify, a spawn failure or an output
   folder git does not ignore each become one explanatory line, never an
   exception.
@@ -57,6 +58,7 @@ import json
 import logging
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -90,6 +92,7 @@ LOCK_STALE_SECONDS = WORKER_TIMEOUT_SECONDS + 300
 LOCK_HARD_CAP_SECONDS = 4 * WORKER_TIMEOUT_SECONDS
 RETRY_AFTER_SECONDS = 3600
 SPAWN_GRACE_SECONDS = 60
+MAX_UNSTARTED_ATTEMPTS = 3
 LOG_MAX_BYTES = 256 * 1024
 MIN_INDEX_SECONDS = 60
 NO_HEAD_KEY = "none"
@@ -123,7 +126,13 @@ _INDEX_BOOTSTRAP = (
     "p = Path(sys.argv[2]) / graph_location.GRAPH_RELATIVE_PATH; "
     "graph_index.update_index(json.loads(p.read_text(encoding='utf-8')), graph_index.index_path_for(p))"
 )
-_SECRET_NAME_RE = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL", re.IGNORECASE)
+_SECRET_NAME_RE = re.compile(
+    r"KEY|TOKEN|SECRET|PASS|CREDENTIAL|AUTH|(?:^|_)PAT(?:_|$)|_PWD$|_URL$|_URI$|_DSN$", re.IGNORECASE
+)
+# The backend choice, and graphify's output-folder override: the graph is read
+# from `graphify-out/`, so it must be written there.
+_DROPPED_NAMES = frozenset({"HARNESS_GRAPH_BACKEND", "GRAPHIFY_OUT"})
+WORKERS_ENV = "GRAPHIFY_MAX_WORKERS"
 
 
 class Decision(str, Enum):
@@ -218,11 +227,12 @@ def switch_status() -> tuple[bool, str]:
     if value in _ON_VALUES:
         return True, f"{SWITCH_ENV} is set to {value!r}"
     try:
-        present = switch_file().exists()
-    except OSError:
-        present = False
+        path = switch_file()
+        present = path.exists()
+    except Exception:  # noqa: BLE001 -- no usable home folder means off, never an error
+        return False, "off (no usable home folder)"
     if present:
-        return True, f"switched on by {switch_file()}"
+        return True, f"switched on by {path}"
     return False, "off by default (no switch file)"
 
 
@@ -233,14 +243,29 @@ def enabled() -> bool:
 _GITFILE_MAX_BYTES = 4096
 
 
+def _read_small(path: Path) -> str | None:
+    """The first bytes of a regular file as text; None for anything else, or on any error.
+
+    A FIFO, device, folder or symbolic link is never opened.
+    """
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None
+        with open(path, "rb") as fh:
+            return fh.read(_GITFILE_MAX_BYTES).decode("utf-8", errors="replace")
+    except (OSError, ValueError):
+        return None
+
+
 def checkout_kind(root: Path) -> tuple[str, Path | None]:
     """`(kind, primary)` for `root`, read from its `.git` entry without running git.
 
     kind is "primary" (`.git` is a folder), "linked" (a worktree: `.git` is a
-    file whose `gitdir:` names `<primary>/.git/worktrees/<name>`; `primary` is
-    that checkout), "none" (no `.git`), or "other" (a submodule's gitfile, a
-    separate git dir, or anything unreadable or odd). Only a primary checkout
-    is ever refreshed or built.
+    file whose `gitdir:` names `<primary>/.git/worktrees/<name>`, and that
+    folder's own `gitdir` file names this `.git` back; `primary` is that
+    checkout), "none" (no `.git`), or "other" (a submodule's gitfile, a
+    separate git dir, a folder that only claims to be a worktree, or anything
+    unreadable or odd). Only a primary checkout is ever refreshed or built.
     """
     dotgit = Path(root) / ".git"
     try:
@@ -248,18 +273,29 @@ def checkout_kind(root: Path) -> tuple[str, Path | None]:
             return "primary", None
         if not dotgit.exists():
             return "none", None
-        with dotgit.open("rb") as fh:
-            text = fh.read(_GITFILE_MAX_BYTES).decode("utf-8", errors="replace")
-    except OSError:
+    except (OSError, ValueError):
         return "other", None
-    primary = _worktree_primary(Path(root), text)
+    text = _read_small(dotgit)
+    primary = _worktree_primary(Path(root), text) if text is not None else None
     return ("linked", primary) if primary is not None else ("other", None)
 
 
+def _local_path(value: str) -> bool:
+    """False for an empty value, one with a NUL byte, or a network (UNC) path: never looked up."""
+    return bool(value) and "\x00" not in value and not value.startswith(("\\\\", "//"))
+
+
 def _worktree_primary(root: Path, gitfile_text: str) -> Path | None:
+    """The primary checkout `root` is a worktree of, proven by git's two-way link.
+
+    The `.git` file alone proves nothing: any folder can ship one naming any
+    repository on the machine. Git also records the worktree in the primary
+    (`<primary>/.git/worktrees/<name>/gitdir` holds the path of the worktree's
+    `.git`), and a folder cannot write that record for itself.
+    """
     line = next((ln for ln in gitfile_text.splitlines() if ln.startswith("gitdir:")), "")
     value = line[len("gitdir:"):].strip()
-    if not value:
+    if not _local_path(value):
         return None
     gitdir = Path(value)
     if not gitdir.is_absolute():
@@ -268,8 +304,16 @@ def _worktree_primary(root: Path, gitfile_text: str) -> Path | None:
     admin = gitdir.parent  # <primary>/.git/worktrees
     if admin.name != "worktrees" or admin.parent.name != ".git":
         return None
-    primary = admin.parent.parent
-    return primary if (primary / ".git").is_dir() else None
+    back = (_read_small(gitdir / "gitdir") or "").strip()
+    if not _local_path(back):
+        return None
+    target = Path(back) if Path(back).is_absolute() else gitdir / back
+    try:
+        if not os.path.samefile(target, root / ".git"):
+            return None
+    except (OSError, ValueError):
+        return None
+    return admin.parent.parent
 
 
 def repo_state_dir(repo_root: Path) -> Path:
@@ -357,7 +401,8 @@ def _held(state: dict | None, key: str, reason: str, now: float) -> Outcome | No
     Every comparison is `0 <= age < window`: a timestamp in the future (clock
     set back, a copied folder) never counts as a recent attempt. A request
     that no worker ever recorded a start for blocks only for the spawn grace,
-    then is simply made again: nothing is reported as failed.
+    then is simply made again; after `MAX_UNSTARTED_ATTEMPTS` in a row it is
+    reported and left alone for `RETRY_AFTER_SECONDS`.
     """
     if state is None or state.get("head") != key:
         return None
@@ -381,7 +426,20 @@ def _held(state: dict | None, key: str, reason: str, now: float) -> Outcome | No
         return Outcome(Decision.RUNNING, "starting")
     if _is_number(started) and 0 <= age < RETRY_AFTER_SECONDS:
         return Outcome(Decision.COOLDOWN, "the last refresh did not finish")
+    if _unstarted_attempts(state, key) >= MAX_UNSTARTED_ATTEMPTS and 0 <= age < RETRY_AFTER_SECONDS:
+        return Outcome(
+            Decision.COOLDOWN,
+            f"the background worker did not start in {MAX_UNSTARTED_ATTEMPTS} attempts",
+        )
     return None
+
+
+def _unstarted_attempts(state: dict | None, key: str) -> int:
+    """How many requests in a row for this HEAD no worker ever recorded a start for."""
+    if state is None or state.get("head") != key or _is_number(state.get("started_at")):
+        return 0
+    attempts = state.get("attempts")
+    return attempts if isinstance(attempts, int) and attempts > 0 else 1
 
 
 def _refusal(repo_root: Path) -> str | None:
@@ -400,11 +458,11 @@ def _refusal(repo_root: Path) -> str | None:
     return None
 
 
-def _record_request(folder: Path, key: str, now: float) -> bool:
+def _record_request(folder: Path, key: str, now: float, attempts: int = 1) -> bool:
     """Note, before the worker starts, that one is about to be. False when it could not be written."""
     try:
         folder.mkdir(parents=True, exist_ok=True)
-        _write_state(folder / STATE_NAME, {"head": key, "requested_at": now})
+        _write_state(folder / STATE_NAME, {"head": key, "requested_at": now, "attempts": attempts})
     except OSError as exc:
         log.warning("could not record the refresh request: %s", exc)
         return False
@@ -454,6 +512,7 @@ def _request_refresh(
     current = time.time() if now is None else now
     if not enabled():
         return Outcome(Decision.DISABLED)
+    repo_root = Path(os.path.abspath(repo_root))  # the worker runs from another folder
     if checkout_kind(repo_root)[0] in ("linked", "other"):
         return Outcome(
             Decision.UNAVAILABLE,
@@ -484,7 +543,8 @@ def _request_refresh(
 
     # Recorded first, so a worker that starts at once finds the request and
     # writes its own record after it, never before.
-    _record_request(folder, key, current)
+    earlier = _unstarted_attempts(state, key)
+    _record_request(folder, key, current, 1 if earlier >= MAX_UNSTARTED_ATTEMPTS else earlier + 1)
     try:
         (spawn or _spawn_worker)(repo_root, key)
     except OSError as exc:
@@ -532,18 +592,24 @@ def _spawn_worker(repo_root: Path, key: str) -> None:
 
 
 def local_only_env(environ: Mapping[str, str]) -> dict[str, str]:
-    """A copy of `environ` without the backend choice or anything credential-shaped.
+    """A copy of `environ` for the worker: no backend choice, nothing credential-shaped.
 
-    Any name containing KEY, TOKEN, SECRET, PASSWORD, PASSWD or CREDENTIAL
-    (case-insensitive) is dropped: a blunt filter on purpose, because the
-    worker needs none of them and a missed one would hand a secret to code
-    this module does not control.
+    Any name containing KEY, TOKEN, SECRET, PASS, CREDENTIAL or AUTH, a PAT
+    part, or ending in _PWD, _URL, _URI or _DSN (case-insensitive) is dropped:
+    a blunt filter on purpose, because the worker needs none of them and a
+    missed one would hand a secret to code this module does not control. It
+    works on names only, so a secret under an unrelated name still passes.
+    graphify's output-folder override is dropped too, and unless the user set
+    a worker count, graphify gets half the cores: a background refresh must
+    not take the whole machine.
     """
     env = {
         name: value for name, value in environ.items()
-        if name.upper() != "HARNESS_GRAPH_BACKEND" and not _SECRET_NAME_RE.search(name)
+        if name.upper() not in _DROPPED_NAMES and not _SECRET_NAME_RE.search(name)
     }
     env["GRAPHIFY_VIZ_NODE_LIMIT"] = graph_refresh.VIZ_NODE_LIMIT
+    if not any(name.upper() == WORKERS_ENV for name in env):
+        env[WORKERS_ENV] = str(max(1, (os.cpu_count() or 2) // 2))
     return env
 
 
@@ -582,8 +648,10 @@ def _run_local_refresh(repo_root: Path) -> str:
     cmd = graph_refresh.build_graphify_command("update", repo_root, graph_refresh.AUTO_BACKEND)
     with (folder / LOG_NAME).open("ab") as log_file:
         try:
+            # From the repository: graphify stamps the commit it finds there
+            # and keeps its manifest relative to the folder it runs in.
             result = subprocess.run(
-                cmd, env=local_only_env(os.environ), stdin=subprocess.DEVNULL,
+                cmd, cwd=repo_root, env=local_only_env(os.environ), stdin=subprocess.DEVNULL,
                 stdout=log_file, stderr=log_file,
                 timeout=WORKER_TIMEOUT_SECONDS, check=False,
             )
@@ -722,12 +790,18 @@ def run_worker(
         return 1
 
 
-def _truncate_oversized_log(log_path: Path) -> None:
+def _trim_log(log_path: Path) -> None:
+    """Keep only the newest part of a log that outgrew `LOG_MAX_BYTES`."""
     try:
-        if log_path.stat().st_size > LOG_MAX_BYTES:
-            log_path.write_bytes(b"")
-    except OSError:
-        pass
+        size = log_path.stat().st_size
+        if size <= LOG_MAX_BYTES:
+            return
+        with log_path.open("rb") as fh:
+            fh.seek(size - LOG_MAX_BYTES // 2)
+            tail = fh.read()
+        log_path.write_bytes(tail)
+    except OSError as exc:
+        log.warning("could not trim %s: %s", log_path, exc)
 
 
 def _run_worker(
@@ -747,7 +821,7 @@ def _run_worker(
     error = ""
     index = "skipped"
     try:
-        _truncate_oversized_log(folder / LOG_NAME)
+        _trim_log(folder / LOG_NAME)
         # Recorded before the work so a worker that dies still leaves a trace.
         _write_state(folder / STATE_NAME, {
             "head": key, "started_at": started, "finished_at": None, "ok": None,
@@ -763,6 +837,7 @@ def _run_worker(
             "seconds": round(finished - started, 1),
         })
     finally:
+        _trim_log(folder / LOG_NAME)  # one run's output is bounded too
         _release_lock(lock, started)
     return 1 if error else 0
 
@@ -780,7 +855,7 @@ def describe(outcome: Outcome, repo_root: Path) -> str | None:
     prefix = "[agent-harness] "
     decision = outcome.decision
     if decision is Decision.STARTED:
-        local = "no hosted model is called and no API key is passed on"
+        local = "no hosted model is called; credential-named variables are not passed on"
         if outcome.detail == "invalid":
             return (
                 f"{prefix}Code graph is INVALID (corrupt or truncated). A local rebuild was started in "
@@ -797,7 +872,10 @@ def describe(outcome: Outcome, repo_root: Path) -> str | None:
             f"({local}); graph tools answer from the older graph until it finishes."
         )
     if decision is Decision.RUNNING:
-        return f"{prefix}Code graph is out of date; a background refresh is already running ({outcome.detail})."
+        return (
+            f"{prefix}Code graph is missing or out of date; a background refresh is already "
+            f"running ({outcome.detail})."
+        )
     if decision is Decision.BUSY:
         return (
             f"{prefix}Code graph is out of date; {outcome.detail}. "
@@ -852,10 +930,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.repo_root is None:
         parser.error(f"{args.action} needs a repository root")
+    root = Path(os.path.abspath(args.repo_root))
     if args.action == "run":
-        return run_worker(args.repo_root, key=args.key)
-    outcome = request_refresh(args.repo_root, allow_build=True)
-    line = describe(outcome, args.repo_root)
+        return run_worker(root, key=args.key)
+    outcome = request_refresh(root, allow_build=True)
+    line = describe(outcome, root)
     if outcome.decision is Decision.DISABLED:
         line = "[agent-harness] Automatic graph refresh is off; switch it on with: python graph_auto.py enable"
     if line:
