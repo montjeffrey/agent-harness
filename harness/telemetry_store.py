@@ -194,6 +194,28 @@ class KeySaltError(Exception):
     a new salt would stop this machine's keys matching the others'."""
 
 
+def key_cache_path() -> Path:
+    """The local cache of project sources (see `telemetry_export.ProjectKeys`)."""
+    return telemetry_dir() / "project_keys.json"
+
+
+def _salt_was_used_before() -> bool:
+    """Whether this machine has already keyed projects with a salt.
+
+    Evidence is a non-empty ``sources`` map in the key cache. A project's
+    source is cached only after the salt for its key was obtained, so a
+    populated map means a salt existed; the unsalted ``keys`` format and an
+    empty ``sources`` map (an old cache rewritten with nothing in it) do not.
+    An unreadable cache counts as no evidence.
+    """
+    try:
+        data = json.loads(key_cache_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    sources = data.get("sources") if isinstance(data, dict) else None
+    return isinstance(sources, dict) and bool(sources)
+
+
 def parse_key_salt(text: str) -> bytes:
     """`text` as a salt: exactly 64 hex characters, a BOM and blanks allowed.
 
@@ -255,12 +277,54 @@ def _write_key_salt(salt: bytes) -> None:
         _write_private(tmp, _salt_bytes(salt))
 
 
+def _place_without_link(tmp: Path, path: Path, data: bytes) -> None:
+    """Put the finished `tmp` at `path` only if `path` does not exist, on a
+    filesystem without hard links. Never overwrites another writer's salt.
+
+    Windows renames, which refuses an existing target and shows a whole file
+    or none. Elsewhere rename would overwrite, so the salt is created with an
+    exclusive open and written in; if that write fails the target is removed
+    again so no truncated salt is left behind.
+    """
+    if os.name == "nt":
+        try:
+            os.rename(tmp, path)
+        except FileExistsError:
+            pass
+        return
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return
+    try:
+        handle = os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        _unlink_quietly(path)
+        raise
+    try:
+        with handle:
+            handle.write(data)
+    except BaseException:
+        _unlink_quietly(path)
+        raise
+
+
+def _unlink_quietly(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
 def _create_key_salt(salt: bytes) -> None:
     """Write the first salt only if no other process has made one meanwhile.
 
-    The file is written in full beside the target, then hard-linked into
-    place, which fails if the target exists: there is no moment where a
-    half-written salt is visible, and the first writer always wins.
+    The file is written in full beside the target, then placed with a step
+    that fails if the target exists, so the first writer always wins and a
+    failed write leaves no salt behind. Hard-linking shows a whole file or
+    none; without hard links see `_place_without_link` for the one short
+    window on POSIX where a reader can see the file before its content.
     """
     path = key_salt_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -272,14 +336,7 @@ def _create_key_salt(salt: bytes) -> None:
         except FileExistsError:
             pass
         except OSError:
-            # No hard links on this filesystem: fall back to an exclusive
-            # create, which still never overwrites another writer's salt.
-            try:
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
-            except FileExistsError:
-                return
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(_salt_bytes(salt))
+            _place_without_link(tmp, path, _salt_bytes(salt))
     finally:
         try:
             tmp.unlink()
@@ -299,6 +356,14 @@ def key_salt(create: bool = True) -> bytes | None:
     salt = _read_key_salt(path)
     if salt is not None or not create:
         return salt
+    if _salt_was_used_before():
+        cache = key_cache_path()
+        raise KeySaltError(
+            f"the project-key salt {path} is missing, but this machine has already exported keys made with one; "
+            "making a new salt would silently re-key every project. Either restore the salt from another machine "
+            "with `agent-harness-telemetry machine --set-salt -`, or, to accept new keys knowingly, "
+            f"delete {cache} and run again"
+        )
     _create_key_salt(secrets.token_bytes(KEY_SALT_BYTES))
     salt = _read_key_salt(path)  # whichever writer won
     if salt is None:

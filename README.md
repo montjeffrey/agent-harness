@@ -611,11 +611,16 @@ agent-harness-telemetry machine --set-salt -   # on each other machine; paste it
 ```
 
 `--set-salt -` reads the salt from stdin so it stays out of shell history;
-`--set-salt HEX` also works. A salt is exactly 64 hex characters and not one
+`--set-salt HEX` also works but prints a warning, because the value then sits
+in shell history and the process list. A salt is exactly 64 hex characters and not one
 repeated byte. Treat it like a password and keep it out of the synced
 folder. A machine without the shared salt makes its own, and its projects
 then get keys that do not group with the other machines'. If the salt file
-is missing, it is created; if it is empty, damaged, unreadable or locked,
+is missing on first use, it is created. A salt that goes missing after keys
+were made with it (the local key cache `~/.agent-harness/telemetry/project_keys.json`
+already lists projects) is not re-created: the command stops and says to
+restore it with `--set-salt -`, or to delete that cache file if you accept new
+keys. If it is empty, damaged, unreadable or locked,
 commands stop with an error instead of making a new one (a new salt would
 silently re-key every project). Run `--set-salt` to repair it.
 
