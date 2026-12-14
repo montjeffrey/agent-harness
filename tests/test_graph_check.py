@@ -88,6 +88,24 @@ def test_fresh_graph_is_silent(tmp_path: Path, monkeypatch) -> None:
     assert graph_check.check(tmp_path) is None
 
 
+def test_an_enrolled_repo_with_a_current_graph_is_not_asked_for_its_git_common_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enrolled: set[Path]
+) -> None:
+    """Session start is a hot path: enrollment answers the consent question on
+    its own, so the worktree lookup (one more git process) is skipped."""
+    head = "ab12cd34" + "0" * 32
+    _write_graph(tmp_path, built_at=head)
+    enrolled.add(tmp_path.resolve())
+    monkeypatch.setattr(graph_location, "git_head", lambda _root: head)
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: False)
+
+    def unexpected(_root: Path) -> Path | None:
+        raise AssertionError("an enrolled repository needs no worktree lookup")
+
+    monkeypatch.setattr(memory_store, "git_common_dir", unexpected)
+    assert graph_check.check(tmp_path) is None
+
+
 def test_stale_graph_reports_refresh(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv(graph_auto.DISABLE_ENV, "0")  # the manual wording applies only when auto-refresh is off
     _write_graph(tmp_path, built_at="dead" + "b" * 36)
