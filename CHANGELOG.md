@@ -168,7 +168,7 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
   gives graphify a second node for it with no source file, so
   `graph_callers orders` was ambiguous and `graph_find` listed rows without a
   location. Those uses now count for the table itself, in the CLI, the MCP
-  tools and the Grep hint (`harness/graph_sql.py`). Names match by schema;
+  tools and the memory packet's graph notes (`harness/graph_sql.py`). Names match by schema;
   where the creating file is not clear, the uses are one row ranked last.
   Graphs without SQL give the same answers as before.
 - The Claude Code telemetry collector counted each API response once per

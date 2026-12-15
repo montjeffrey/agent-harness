@@ -249,8 +249,9 @@ file instead.
 name with or without schema and quotes (`orders`, `public.orders`), and
 `callers` and `impact` count every SQL file the graph links to it. Tables of
 one name in two schemas stay apart. A table created again in a test gives way
-to the real one, and in a folder of migrations the newest definition stands
-for the table. Where it is not clear which file creates a name, the graph does
+to the real one, and among migrations the newest file that creates it stands
+for the table, also when that is a later `IF NOT EXISTS`; `find` still lists
+the earlier ones. Where it is not clear which file creates a name, the graph does
 not guess: its uses are one row, after every result that has a place. The graph
 does not hold everything SQL says: row-level security policies are not in it,
 it misses some uses inside function bodies, and it has no links from
