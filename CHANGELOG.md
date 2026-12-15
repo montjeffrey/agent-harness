@@ -208,6 +208,12 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 
 ### Changed
 
+- The `graph` extra now asks for `graphifyy[sql]`, so the code graph covers
+  `.sql` files. Without graphify's SQL parser those files were left out, with
+  one line in the build output as the only sign. `agent-harness-doctor` warns
+  when the parser is missing, and the install advice names it. An existing
+  install gets it on reinstall, or with
+  `pipx inject agent-harness-kit tree-sitter-sql`; refresh the graph after.
 - `install.py` (repo root) is now a thin shim that re-exports
   `harness.install_cli`'s public names, kept for `./setup.sh` / `.\setup.ps1`
   and any existing `python install.py ...` muscle memory in a source
