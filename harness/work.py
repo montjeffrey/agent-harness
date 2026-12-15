@@ -768,6 +768,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     finish_p.add_argument("task_id")
     finish_p.add_argument("--session", required=True, help="the session that started the task")
     finish_p.add_argument("--project", default=".", help="repository or directory within it (default: current directory)")
+    from harness import packets  # imported here: packets imports this module
+
+    packets.add_subparser(sub)
     return parser.parse_args(argv)
 
 
@@ -787,6 +790,10 @@ def main(argv: list[str] | None = None) -> int:
                 print("status: success\nsummary: no recorded tasks\nnext_actions: start a task before implementation\nartifacts:")
             else:
                 print("status: success\nsummary: recorded tasks\nnext_actions: finish completed tasks to release path claims\nartifacts:\n" + "\n\n".join(_render_task(task) for task in tasks))
+        elif args.command == "packet":
+            from harness import packets
+
+            return packets.run(args)
         elif args.command == "diff":
             print(diff(project, args.task_id))
         else:
