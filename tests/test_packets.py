@@ -796,3 +796,95 @@ def test_output_survives_a_console_that_cannot_encode_the_text(
     console.flush()
 
     assert code == 0 and "Arrow \u2192 and \u0142" in raw.getvalue().decode("utf-8")
+
+
+# ------------------------------------------------- found by planning with it
+
+
+@pytest.mark.parametrize("field, value", [
+    ("title", "TODO: name this packet"), ("acceptance", ["TODO"]), ("no_red_test", "TODO"),
+])
+def test_skeleton_text_left_in_a_packet_is_a_problem(field: str, value: Any) -> None:
+    packet = _packet("p9", **{field: value})
+    if field == "no_red_test":
+        del packet["red_test"]
+
+    assert _has(_problems(_plan(packet)), "p9", field, "TODO")
+
+
+def test_a_command_still_holding_skeleton_text_is_a_problem() -> None:
+    packet = _packet("p9", checks=[{"command": ["TODO"], "expect": "all pass"}])
+
+    assert _has(_problems(_plan(packet)), "p9", "checks[0].command", "TODO")
+
+
+def test_text_that_only_mentions_a_todo_is_fine() -> None:
+    assert _problems(_plan(_packet("p1", title="List every TODO comment"))) == []
+
+
+def test_editing_a_folder_is_refused_because_a_packet_names_its_files() -> None:
+    plan, _, _ = packets.parse_plan(_plan(_packet("p1", edit=[{"path": "src"}])))
+    assert plan is not None
+
+    problems = [str(p) for p in packets.tree_problems(plan, ["src/limits.py"])]
+
+    assert _has(problems, "p1", "edit", "src is a folder")
+
+
+@pytest.mark.parametrize("field, value", [
+    ("create", ["src/a`b.py", "tests/test_p1.py"]),
+    ("checks", [{"command": ["echo", "a`b"], "expect": "prints"}]),
+    ("edit", [{"path": "src/p1.py", "symbol": "a`b"}]),
+])
+def test_a_backtick_is_refused_where_the_rendering_puts_code(field: str, value: Any) -> None:
+    assert _has(_problems(_plan(_packet("p1", **{field: value}))), "p1", field, "backtick")
+
+
+def test_a_collision_names_one_shared_path_once() -> None:
+    problems = _problems(_plan(
+        _packet("p1", edit=[{"path": "src/app.py"}]), _packet("p2", edit=[{"path": "src/app.py"}]),
+    ))
+
+    (collision,) = [p for p in problems if "collides" in p]
+    assert collision.count("src/app.py") == 1
+
+
+def test_check_prints_the_waves(repo: Path, capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    data = _ready_plan(repo)
+    (tmp_path / "p.json").write_text(json.dumps(data), encoding="utf-8")
+
+    code, out, _ = _run(capsys, "check", data["id"], "--file", str(tmp_path / "p.json"), "--project", str(repo))
+
+    assert code == 0
+    assert "wave 1: " in out
+
+
+def test_a_plan_file_for_another_plan_id_is_a_problem(
+    repo: Path, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    data = _ready_plan(repo)
+    (tmp_path / "p.json").write_text(json.dumps(data), encoding="utf-8")
+
+    code, out, _ = _run(capsys, "check", "another-plan", "--file", str(tmp_path / "p.json"), "--project", str(repo))
+
+    assert code == 1
+    assert f"holds plan '{data['id']}'" in out
+
+
+def test_new_does_not_replace_a_plan_that_appears_meanwhile(
+    repo: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _stored(repo, "raced")
+    real = work.select_base
+
+    def other_planner_wins(*args: Any, **kwargs: Any) -> Any:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("theirs", encoding="utf-8")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(work, "select_base", other_planner_wins)
+
+    code, _, err = _run(capsys, "new", "raced", "--title", "Mine", "--project", str(repo))
+
+    assert code == 2 and "already exists" in err
+    assert path.read_text(encoding="utf-8") == "theirs"
