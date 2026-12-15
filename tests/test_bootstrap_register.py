@@ -40,6 +40,77 @@ def _commands(settings: dict, event: str) -> list[str]:
     ]
 
 
+def _hook_dicts(settings: dict, event: str) -> list[dict]:
+    return [hook for entry in settings["hooks"].get(event, []) for hook in entry.get("hooks", [])]
+
+
+def _to_exec_form(settings: dict, harness_root: Path) -> dict:
+    """Rewrite every harness hook the way claude-profile-kit's hook-exec-form
+    does: the interpreter becomes `command`, the script moves into `args`, and
+    every other key keeps its place."""
+    converted = json.loads(json.dumps(settings))
+    for entries in converted["hooks"].values():
+        for entry in entries:
+            new_hooks = []
+            for hook in entry["hooks"]:
+                interpreter, _, _ = hook["command"].partition(" ")
+                leaf = hook["command"].rsplit("/", 1)[-1].strip("\"'")
+                rewritten: dict = {}
+                for key, value in hook.items():
+                    if key == "command":
+                        rewritten["command"] = interpreter
+                        rewritten["args"] = [f"{harness_root.as_posix()}/hooks/claude/{leaf}"]
+                    else:
+                        rewritten[key] = value
+                new_hooks.append(rewritten)
+            entry["hooks"] = new_hooks
+    return converted
+
+
+class TestIsOurs:
+    LEAF = "claim_guard.py"
+
+    def test_matches_the_script_in_a_string_form_command(self) -> None:
+        entry = {"hooks": [{"type": "command", "command": "/py 'C:/kit/hooks/claude/claim_guard.py'"}]}
+        assert br._is_ours(entry, self.LEAF)
+
+    def test_matches_the_script_in_exec_form_args(self) -> None:
+        entry = {
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": "C:/venv/Scripts/python.exe",
+                    "args": ["C:/kit/hooks/claude/claim_guard.py"],
+                }
+            ]
+        }
+        assert br._is_ours(entry, self.LEAF)
+
+    def test_matches_a_backslashed_script_among_other_args(self) -> None:
+        entry = {
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": "C:\\venv\\Scripts\\python.exe",
+                    "args": ["-X", "utf8", "C:\\kit\\hooks\\claude\\claim_guard.py"],
+                }
+            ]
+        }
+        assert br._is_ours(entry, self.LEAF)
+
+    def test_ignores_a_foreign_exec_form_hook(self) -> None:
+        entry = {
+            "hooks": [
+                {"type": "command", "command": "C:/node.exe", "args": ["C:/other/claim_guard.py.js"]}
+            ]
+        }
+        assert not br._is_ours(entry, self.LEAF)
+
+    def test_ignores_args_that_are_not_a_list(self) -> None:
+        entry = {"hooks": [{"type": "command", "command": "C:/node.exe", "args": {"x": 1}}]}
+        assert not br._is_ours(entry, self.LEAF)
+
+
 class TestMergeHooks:
     def test_registers_every_user_scope_hook_into_empty_settings(
         self, harness_root: Path
@@ -106,6 +177,61 @@ class TestMergeHooks:
         assert len(new["hooks"]["SessionStart"]) == 1
         assert _commands(new, "SessionStart")[0].startswith("/new/py ")
         assert any(action.endswith("updated") for action in actions)
+
+    def test_rerun_over_exec_form_entries_changes_nothing(self, harness_root: Path) -> None:
+        """A profile kit may rewrite our hooks so the interpreter is `command`
+        and the script sits in `args` (launched directly, not through a shell).
+        A re-run must still see them as ours: no duplicate, no rewrite back."""
+        exec_form = _to_exec_form(br.merge_hooks({}, harness_root, "/py")[0], harness_root)
+
+        merged, actions = br.merge_hooks(exec_form, harness_root, "/py")
+
+        assert merged == exec_form
+        assert actions and all(action.endswith("already current") for action in actions)
+
+    def test_exec_form_settings_missing_one_hook_only_gain_that_hook(
+        self, harness_root: Path
+    ) -> None:
+        """The live failure: exec-form entries installed before the hand-off
+        hook existed. The re-run must add the hand-off hook and nothing else."""
+        exec_form = _to_exec_form(br.merge_hooks({}, harness_root, "/py")[0], harness_root)
+        for event in ("Stop", "SessionEnd"):
+            exec_form["hooks"][event] = [
+                entry
+                for entry in exec_form["hooks"][event]
+                if not entry["hooks"][0]["args"][0].endswith("/handoff_capture_hook.py")
+            ]
+            assert len(exec_form["hooks"][event]) == 1
+
+        merged, actions = br.merge_hooks(exec_form, harness_root, "/py")
+
+        registered = [action for action in actions if not action.endswith("already current")]
+        assert registered == [
+            "Stop/handoff_capture_hook.py: registered",
+            "SessionEnd/handoff_capture_hook.py: registered",
+        ]
+        for event in ("Stop", "SessionEnd"):
+            assert len(merged["hooks"][event]) == 2
+        for event in ("SessionStart", "PreToolUse", "PostToolUse"):
+            assert merged["hooks"][event] == exec_form["hooks"][event]
+
+    def test_reinstall_updates_an_exec_form_entry_in_place_and_keeps_its_form(
+        self, harness_root: Path
+    ) -> None:
+        exec_form = _to_exec_form(br.merge_hooks({}, harness_root, "/old/py")[0], harness_root)
+
+        merged, actions = br.merge_hooks(exec_form, harness_root, "/new/py")
+
+        claim = _hook_dicts(merged, "PreToolUse")[1]
+        assert claim == {
+            "type": "command",
+            "command": "/new/py",
+            "args": [f"{harness_root.as_posix()}/hooks/claude/claim_guard.py"],
+            "timeout": 10,
+        }
+        for event, entries in exec_form["hooks"].items():
+            assert len(merged["hooks"][event]) == len(entries), event
+        assert all(action.endswith("updated") for action in actions)
 
     def test_preserves_unrelated_settings_and_foreign_hooks(self, harness_root: Path) -> None:
         existing = {
