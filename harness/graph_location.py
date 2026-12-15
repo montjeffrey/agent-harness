@@ -41,6 +41,8 @@ graph_refresh.py, and the Wave 3 Query Contract Agent):
     git_head(repo_root)            -> str | None
     git_is_dirty(repo_root)        -> bool | None    (None means "could not tell")
     report_health(graph_path, repo_root=None) -> GraphHealth
+    record_verified(graph_path, commit)      -- a refresh found the graph current at `commit`
+    verified_commit(graph_path)    -> str | None    (None unless it is about this very file)
 """
 
 from __future__ import annotations
@@ -49,6 +51,8 @@ import json
 import subprocess
 from enum import Enum
 from pathlib import Path
+
+from harness.atomicwrite import atomic_sibling
 
 GRAPH_RELATIVE_PATH = Path("graphify-out") / "graph.json"
 
@@ -79,6 +83,11 @@ INDEX_RELATIVE_PATH = Path("graphify-out") / "semantic-index"
 # built: an untracked graphify-out/ shows up in `git status` and the graph
 # condemns itself (observed on a freshly enrolled clone, 2026-10-12).
 HARNESS_OUTPUT_DIRS = (GRAPH_RELATIVE_PATH.parent.as_posix(), ".agent-harness")
+
+
+# Beside graph.json, so it goes wherever the graph goes and is deleted with it.
+VERIFIED_NAME = "harness-verified.json"
+_VERIFIED_MAX_BYTES = 4096
 
 
 class GraphHealth(str, Enum):
@@ -221,6 +230,37 @@ def git_is_dirty(repo_root: Path) -> bool | None:
     return bool(result.stdout.strip())
 
 
+def _file_signature(graph_path: Path) -> dict[str, int]:
+    stat = graph_path.stat()
+    return {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+
+def record_verified(graph_path: Path, commit: str) -> None:
+    """Note that a refresh at `commit` found nothing to change in this graph.
+
+    graphify leaves graph.json alone then, older `built_at_commit` included,
+    so the stamp by itself reads as stale for good. Raises OSError when the
+    note cannot be written.
+    """
+    note = json.dumps({"commit": commit, **_file_signature(graph_path)})
+    with atomic_sibling(graph_path.with_name(VERIFIED_NAME)) as tmp:
+        tmp.write_text(note + "\n", encoding="utf-8")
+
+
+def verified_commit(graph_path: Path) -> str | None:
+    """The commit this exact graph file was last found current at. Never raises."""
+    try:
+        with graph_path.with_name(VERIFIED_NAME).open("rb") as fh:
+            note = json.loads(fh.read(_VERIFIED_MAX_BYTES))
+        signature = _file_signature(graph_path)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(note, dict) or {k: note.get(k) for k in signature} != signature:
+        return None
+    commit = note.get("commit")
+    return commit if isinstance(commit, str) and commit else None
+
+
 def report_health(graph_path: Path, repo_root: Path | None = None) -> GraphHealth:
     """Classify `graph_path`'s health. Never returns FRESH for a corrupt,
     dirty, or undetermined git state.
@@ -247,5 +287,5 @@ def report_health(graph_path: Path, repo_root: Path | None = None) -> GraphHealt
 
     built = metadata.get("built_at_commit")
     if built and not head.startswith(built) and not built.startswith(head):
-        return GraphHealth.STALE
+        return GraphHealth.FRESH if verified_commit(graph_path) == head else GraphHealth.STALE
     return GraphHealth.FRESH
