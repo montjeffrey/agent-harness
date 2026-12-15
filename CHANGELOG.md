@@ -70,6 +70,15 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
   `machine.json`, never exported); with one set, that daily run is
   `collect --then-export`, which exports under the collect lock and records
   its outcome for `machine` to show, so synced folders fill hands-off.
+- Task packets: `agent-harness-work packet new | check | show`. A planner
+  splits a large change into packets in one JSON plan file outside the
+  repository; each packet names its exact files, the test that must fail
+  first, its checks, acceptance and what is out of scope. `check` needs no
+  model, graph or memory: it reports incomplete packets, dependency cycles,
+  independent packets that share a file, and paths that do not match the base
+  commit, then prints which packets may run in parallel. `show` renders one
+  packet in at most 6,000 characters. Nothing runs a plan's commands or starts
+  a task from it.
 
 
 - On-demand MCP gate (`agent-harness-gate`, `harness.mcp_gate`): one small

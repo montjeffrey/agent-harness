@@ -715,8 +715,10 @@ the harness server registered.
 A planner can split a large change into packets and write them as one JSON
 plan file. `packet check` verifies the plan without a model, the graph or
 memory: every packet is complete, dependencies exist and do not cycle, no two
-independent packets claim overlapping paths (case-insensitively), and the
-paths agree with the files at the plan's base commit. It also prints which
+independent packets claim overlapping paths (letter case and Unicode spelling
+ignored), and the paths agree with the files at the plan's base commit: an
+edited path is a file there, a created one is new, and none goes through a
+symbolic link or into `.git`. It also prints which
 packets may run in parallel (waves). `packet show` renders one packet as the
 short Markdown document an executor works from.
 
@@ -739,7 +741,9 @@ a full commit sha. A packet has `id`, `title`, `goal`, `checks`
 (`{"path", "symbol"?}`) or `create`, and either `red_test` (`path`, `names`,
 `command`, `expect`) or `no_red_test` with a one-line reason; `depends_on`,
 `read` (`{"path", "lines"?, "why"?}`) and `out_of_scope` are optional.
-Unknown keys are errors. Commands are lists of strings and are never run.
+Unknown keys are errors. Commands are lists of strings, not shell lines, and
+nothing here runs them; write them to be started from the top of the checkout,
+with exit code 0 as success. `expect` is for the reader.
 A rendered packet is limited to 6,000 characters: `read` entries are dropped
 from the end first and the count is printed; a packet too large without them
 must be split.
