@@ -854,7 +854,7 @@ def test_local_refresh_names_the_distribution_when_graphify_is_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _patch_graphify(monkeypatch, available=False)
-    with pytest.raises(RuntimeError, match="graphifyy"):
+    with pytest.raises(RuntimeError, match=r'inject agent-harness-kit "graphifyy\[sql\]"'):
         graph_auto._run_local_refresh(tmp_path)
 
 
