@@ -559,11 +559,14 @@ def check_graphify() -> CheckResult:
             'graph_refresh needs it (pip install "graphifyy[sql]")',
         )
     if not _importable("tree_sitter_sql"):
+        # Names the parser, not `graphifyy[sql]`: `pipx inject` skips a package
+        # the environment already has, and graphify is already here.
         return CheckResult(
             "WARN", "graphify",
             "python module importable, but its SQL parser is missing -- .sql files are left "
             "out of the graph (pip install tree-sitter-sql, or with pipx: "
-            "pipx inject agent-harness-kit tree-sitter-sql), then refresh the graph",
+            "pipx inject agent-harness-kit tree-sitter-sql; reinstalling with the graph extra "
+            "also brings it), then refresh the graph",
         )
     return CheckResult("PASS", "graphify", "python module and its SQL parser importable")
 
