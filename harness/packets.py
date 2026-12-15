@@ -15,15 +15,15 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 import sys
 import unicodedata
-import shlex
 from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from harness import atomicwrite, work
+from harness import work
 from harness.work import WorkError
 
 SCHEMA = 1
@@ -39,6 +39,9 @@ _DEVICE_NAMES = frozenset(
     | {f"com{n}" for n in range(1, 10)}
     | {f"lpt{n}" for n in range(1, 10)}
 )
+
+# What `new` writes where the planner has to fill something in.
+_UNFINISHED = "TODO"
 
 _PLAN_KEYS = ("schema", "id", "title", "base", "packets")
 _PACKET_KEYS = (
@@ -163,7 +166,17 @@ def _bad_text(value: object) -> str | None:
         return "must not be blank"
     if any(unicodedata.category(ch) in ("Cc", "Zl", "Zp") for ch in value):
         return "must be one line with no control characters"
+    if value.strip() == _UNFINISHED or value.startswith(f"{_UNFINISHED}:"):
+        return f"still holds the skeleton's {_UNFINISHED}"
     return None
+
+
+def _bad_code(value: object) -> str | None:
+    """``_bad_text``, for a value the rendering puts in a code span."""
+    reason = _bad_text(value)
+    if reason is None and "`" in str(value):
+        return "must not contain a backtick"
+    return reason
 
 
 def _bad_id(value: object) -> str | None:
@@ -196,8 +209,8 @@ class _Ctx:
                 self.add(f"{field}.{key}" if field else key, "is missing")
         return True
 
-    def text(self, value: object, field: str) -> str | None:
-        reason = _bad_text(value)
+    def text(self, value: object, field: str, *, code: bool = False) -> str | None:
+        reason = _bad_code(value) if code else _bad_text(value)
         if reason:
             self.add(field, reason)
             return None
@@ -210,17 +223,17 @@ class _Ctx:
             return None
         return str(value)
 
-    def texts(self, value: object, field: str, *, minimum: int = 0) -> tuple[str, ...]:
+    def texts(self, value: object, field: str, *, minimum: int = 0, code: bool = False) -> tuple[str, ...]:
         if not isinstance(value, list):
             self.add(field, "must be a list")
             return ()
         if len(value) < minimum:
             self.add(field, f"needs at least {minimum} entr{'y' if minimum == 1 else 'ies'}")
-        items = [self.text(item, f"{field}[{n}]") for n, item in enumerate(value)]
+        items = [self.text(item, f"{field}[{n}]", code=code) for n, item in enumerate(value)]
         return tuple(item for item in items if item is not None)
 
     def path(self, value: object, field: str) -> str | None:
-        reason = _bad_text(value)
+        reason = _bad_code(value)
         if reason:
             self.add(field, reason)
             return None
@@ -235,15 +248,15 @@ class _Ctx:
             return None
 
     def command(self, value: object, field: str) -> tuple[str, ...]:
-        ok = (
-            isinstance(value, list)
-            and value
-            and all(isinstance(a, str) and a and not any(unicodedata.category(c) in ("Cc", "Zl", "Zp") for c in a) for a in value)
-        )
-        if not ok:
+        if not isinstance(value, list) or not value:
             self.add(field, "must be a non-empty list of non-empty strings, not a shell string")
             return ()
-        return tuple(value)  # type: ignore[arg-type]
+        for item in value:
+            reason = _bad_code(item)
+            if reason:
+                self.add(field, f"must be a non-empty list of non-empty strings: {item!r} {reason}")
+                return ()
+        return tuple(value)
 
     def lines(self, value: object, field: str) -> str | None:
         match = _LINES.fullmatch(value) if isinstance(value, str) else None
@@ -267,7 +280,7 @@ def _parse_edit(ctx: _Ctx, raw: object) -> tuple[EditRef, ...]:
         if not ctx.keys(item, field, ("path", "symbol"), ("path",)):
             continue
         path = ctx.path(item.get("path"), f"{field}.path")
-        symbol = ctx.text(item["symbol"], f"{field}.symbol") if "symbol" in item else None
+        symbol = ctx.text(item["symbol"], f"{field}.symbol", code=True) if "symbol" in item else None
         if path is not None:
             out.append(EditRef(path, symbol))
     return tuple(out)
@@ -298,14 +311,12 @@ def _parse_red_test(ctx: _Ctx, raw: object) -> RedTest | None:
         return None
     assert isinstance(raw, dict)
     path = ctx.path(raw.get("path"), "red_test.path")
-    names = ctx.texts(raw.get("names"), "red_test.names", minimum=1) if "names" in raw else ()
+    names = ctx.texts(raw.get("names"), "red_test.names", minimum=1, code=True) if "names" in raw else ()
     command = ctx.command(raw.get("command"), "red_test.command") if "command" in raw else ()
     expect = ctx.text(raw.get("expect"), "red_test.expect") if "expect" in raw else None
     if path is None or not names or not command or expect is None:
         return None
     return RedTest(path, names, command, expect)
-
-
 
 
 def _parse_checks(ctx: _Ctx, raw: object) -> tuple[CheckCommand, ...]:
@@ -495,9 +506,10 @@ def _collision_problems(plan: Plan, ancestors: dict[str, frozenset[str]]) -> lis
                 continue
             hit = _first_overlap(left, right)
             if hit:
+                shared = hit[0] if hit[0] == hit[1] else f"{hit[0]} / {hit[1]}"
                 problems.append(Problem(
                     left.id, "edit/create",
-                    f"collides with packet {right.id} on {hit[0]} / {hit[1]}; "
+                    f"collides with packet {right.id} on {shared}; "
                     "make one depend on the other or split the files",
                 ))
     return problems
@@ -538,15 +550,17 @@ def _made_upstream(path: str, created: list[str], *, containing: bool) -> bool:
 
 def tree_problems(plan: Plan, files: Collection[str]) -> list[Problem]:
     """Check every claimed and read path against the files at the plan's base."""
-    present = set(files)
-    present.update(str(parent) for f in files for parent in PurePosixPath(f).parents if str(parent) != ".")
+    folders = {str(parent) for f in files for parent in PurePosixPath(f).parents if str(parent) != "."}
+    present = set(files) | folders
     ancestors = _ancestors(plan)
     by_id = {p.id: p for p in plan.packets}
     problems: list[Problem] = []
     for packet in plan.packets:
         made = [c for a in ancestors[packet.id] if a in by_id for c in by_id[a].create]
         for edit in packet.edit:
-            if edit.path not in present and not _made_upstream(edit.path, made, containing=False):
+            if edit.path in folders:
+                problems.append(Problem(packet.id, "edit", f"{edit.path} is a folder; list the files to change"))
+            elif edit.path not in present and not _made_upstream(edit.path, made, containing=False):
                 problems.append(Problem(packet.id, "edit", f"{edit.path} does not exist at base and no packet it depends on creates it"))
         for path in packet.create:
             if path in present or path in made:
@@ -744,6 +758,10 @@ def _emit(status: str, summary: str, next_actions: str, artifacts: str, body: li
     print("\n".join(lines + (body or [])))
 
 
+def _exists(plan_id: str, path: Path) -> WorkError:
+    return WorkError(f"plan {plan_id} already exists at {path}; edit that file or pick another id")
+
+
 def command_new(args: argparse.Namespace) -> int:
     plan_id = _require_id(args.plan_id)
     reason = _bad_text(args.title)
@@ -752,12 +770,17 @@ def command_new(args: argparse.Namespace) -> int:
     repo = work.repository_for(Path(args.project))
     path = _plan_path(repo, plan_id)
     if path.exists():
-        raise WorkError(f"plan {plan_id} already exists at {path}; edit that file or pick another id")
+        raise _exists(plan_id, path)
     base = work.select_base(repo, args.base).sha
     path.parent.mkdir(parents=True, exist_ok=True)
     body = json.dumps(_skeleton(plan_id, args.title, base), indent=2, ensure_ascii=False) + "\n"
-    with atomicwrite.atomic_sibling(path) as tmp:
-        tmp.write_bytes(body.encode("utf-8"))
+    try:
+        # "x", not a temp-then-replace write: replacing would overwrite a plan
+        # another planner created since the check above.
+        with path.open("xb") as handle:
+            handle.write(body.encode("utf-8"))
+    except FileExistsError as exc:
+        raise _exists(plan_id, path) from exc
     _emit(
         "success", f"created plan skeleton {plan_id}",
         f"fill in the packet, then run `agent-harness-work packet check {plan_id}`", str(path),
@@ -769,7 +792,11 @@ def _load(args: argparse.Namespace) -> tuple[Path, Analysis]:
     plan_id = _require_id(args.plan_id)
     repo = work.repository_for(Path(args.project))
     path = Path(args.file) if args.file else _plan_path(repo, plan_id)
-    return path, analyze(load_plan_file(path), repo.root)
+    result = analyze(load_plan_file(path), repo.root)
+    if result.plan is not None and result.plan.id not in ("", plan_id):
+        other = Problem("plan", "id", f"this file holds plan {result.plan.id!r}, not {plan_id!r}")
+        result = replace(result, problems=(other, *result.problems))
+    return path, result
 
 
 def _report_problems(name: str, path: Path, result: Analysis) -> int:
@@ -781,6 +808,10 @@ def _report_problems(name: str, path: Path, result: Analysis) -> int:
     return 1
 
 
+def _wave_lines(result: Analysis) -> list[str]:
+    return [f"wave {number}: {', '.join(wave)}" for number, wave in enumerate(result.waves, start=1)]
+
+
 def command_check(args: argparse.Namespace) -> int:
     path, result = _load(args)
     name = args.plan_id
@@ -788,8 +819,8 @@ def command_check(args: argparse.Namespace) -> int:
         return _report_problems(name, path, result)
     _emit(
         "success", f"plan {name} is ready: {len(result.plan.packets)} packet(s) in {len(result.waves)} wave(s)",  # type: ignore[union-attr]
-        f"run `agent-harness-work packet show {name}` for the waves", str(path),
-        (["warnings:"] + [f"- {w}" for w in result.warnings]) if result.warnings else None,
+        f"run `agent-harness-work packet show {name} <packet-id>` for one packet", str(path),
+        _wave_lines(result) + (["warnings:"] + [f"- {w}" for w in result.warnings] if result.warnings else []),
     )
     return 0
 
@@ -802,8 +833,8 @@ def command_show(args: argparse.Namespace) -> int:
     if args.packet_id is None:
         by_id = {p.id: p for p in result.plan.packets}
         body = []
-        for number, wave in enumerate(result.waves, start=1):
-            body.append(f"wave {number}: {', '.join(wave)}")
+        for line, wave in zip(_wave_lines(result), result.waves):
+            body.append(line)
             body += [f"  - {pid}: {by_id[pid].title}" for pid in wave]
         _emit(
             "success", f"plan {name}: {len(by_id)} packet(s) in {len(result.waves)} wave(s)",

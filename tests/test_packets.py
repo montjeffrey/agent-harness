@@ -544,6 +544,7 @@ def test_check_passes_a_ready_stored_plan_with_warnings_allowed(
     data = _ready_plan(repo)
     data["packets"][1].pop("red_test")
     data["packets"][1]["no_red_test"] = "configuration only"
+    data["id"] = "ready"
     stored = _stored(repo, "ready")
     stored.parent.mkdir(parents=True)
     stored.write_text(json.dumps(data), encoding="utf-8")
@@ -725,7 +726,7 @@ def test_the_rendering_of_every_accepted_packet_fits_the_budget() -> None:
 def _store(repo_path: Path, plan_id: str, data: dict[str, Any]) -> None:
     stored = _stored(repo_path, plan_id)
     stored.parent.mkdir(parents=True, exist_ok=True)
-    stored.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    stored.write_text(json.dumps({**data, "id": plan_id}, ensure_ascii=False), encoding="utf-8")
 
 
 def test_show_without_a_packet_lists_packets_and_waves(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -742,6 +743,7 @@ def test_show_without_a_packet_lists_packets_and_waves(repo: Path, capsys: pytes
 
 def test_show_with_a_packet_prints_the_markdown_alone(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
     data = _ready_plan(repo)
+    data["id"] = "render"
     _store(repo, "render", data)
 
     code, out, _ = _run(capsys, "show", "render", "p2", "--project", str(repo))
@@ -773,7 +775,7 @@ def test_show_reads_a_file_that_is_not_stored(repo: Path, capsys: pytest.Capture
     file = tmp_path / "loose.json"
     file.write_text(json.dumps(_ready_plan(repo)), encoding="utf-8")
 
-    code, out, _ = _run(capsys, "show", "loose", "p1", "--file", str(file), "--project", str(repo))
+    code, out, _ = _run(capsys, "show", "demo-plan", "p1", "--file", str(file), "--project", str(repo))
 
     assert code == 0 and out.startswith("# Packet p1")
 
@@ -792,7 +794,7 @@ def test_output_survives_a_console_that_cannot_encode_the_text(
     console = io.TextIOWrapper(raw, encoding="cp1252", errors="strict", newline="")
     monkeypatch.setattr(sys, "stdout", console)
 
-    code = work.main(["packet", "show", "u", "p1", "--file", str(file), "--project", str(repo)])
+    code = work.main(["packet", "show", "demo-plan", "p1", "--file", str(file), "--project", str(repo)])
     console.flush()
 
     assert code == 0 and "Arrow \u2192 and \u0142" in raw.getvalue().decode("utf-8")
