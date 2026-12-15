@@ -38,12 +38,14 @@ _DEVICE_NAMES = frozenset(
 )
 
 # Invisible characters can carry text that a model reads and a reviewer cannot
-# see. Prose may hold the two kinds that emoji and some scripts need, a
-# variation selector and a joiner, but only one of each in a row.
+# see. Prose may hold the two kinds that emoji and some scripts need: after a
+# visible character, at most one variation selector, then at most one joiner.
 _SELECTORS, _JOINERS = "\ufe0e\ufe0f", "\u200c\u200d"
 _JOINED = re.compile(f"[{_SELECTORS}{_JOINERS}]+")
 _ONE_OF_EACH = re.compile(f"[{_SELECTORS}]?[{_JOINERS}]?")
-# Invisible, though Unicode files them under marks, letters and symbols.
+# Drawn as nothing, whatever category Unicode gives them (marks, letters,
+# symbols, unassigned). Ideographic variation selectors are among them, so a
+# CJK name written with one is refused too.
 _BLANKS = re.compile(
     "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2065\u2800\u3164\ufe00-\ufe0d\uffa0\ufff0-\ufff8"
     "\U000e0000-\U000e0fff]"
@@ -167,26 +169,39 @@ def bad_text(value: object) -> str | None:
         return "must not be blank"
     if any(unicodedata.category(ch) in ("Cc", "Zl", "Zp") for ch in value):
         return "must be one line with no control characters"
-    if (
-        any(unicodedata.category(ch) in ("Cf", "Cs") and ch not in _JOINERS for ch in value)
-        or _BLANKS.search(value)
-        or not all(_ONE_OF_EACH.fullmatch(run) for run in _JOINED.findall(value))
-    ):
-        return "must not hold an invisible or direction-changing character"
+    hidden = _hidden(value)
+    if hidden is not None:
+        return f"must not hold an invisible or direction-changing character (U+{ord(hidden):04X})"
+    if "<!--" in value:
+        return "must not hold an HTML comment, which a Markdown viewer hides"
     if value.strip() == UNFINISHED or value.startswith(f"{UNFINISHED}:"):
         return f"still holds the skeleton's {UNFINISHED}"
     return None
 
 
+def _hidden(value: str) -> str | None:
+    """The first character in ``value`` that is drawn as nothing, apart from one
+    selector then one joiner after a visible character; None when there is none."""
+    for ch in value:
+        if (unicodedata.category(ch) in ("Cf", "Cs") and ch not in _JOINERS) or _BLANKS.fullmatch(ch):
+            return ch
+    for run in _JOINED.finditer(value):
+        if not _ONE_OF_EACH.fullmatch(run.group()):
+            return run.group()[0]
+    return None
+
+
 def _bad_code(value: object) -> str | None:
-    """``bad_text``, for a value the rendering puts in a code span."""
+    """``bad_text``, for a path, command or symbol: rendered as code, so no backtick and no joiner."""
     reason = bad_text(value)
     if reason is not None:
         return reason
     if "`" in str(value):
         return "must not contain a backtick"
-    if _JOINED.search(str(value)) or any(unicodedata.category(ch) == "Co" for ch in str(value)):
-        return "must not hold an invisible or direction-changing character"
+    found = _JOINED.search(str(value))
+    hidden = found.group()[0] if found else next((c for c in str(value) if unicodedata.category(c) == "Co"), None)
+    if hidden is not None:
+        return f"must not hold an invisible or direction-changing character (U+{ord(hidden):04X})"
     return None
 
 

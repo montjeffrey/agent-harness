@@ -25,7 +25,7 @@ def _files_section(packet: Packet) -> list[str]:
     lines = ["## Files"]
     if packet.edit:
         lines.append("Edit:")
-        lines += [f"- `{e.path}`" + (f" (symbol: {e.symbol})" if e.symbol else "") for e in packet.edit]
+        lines += [f"- `{e.path}`" + (f" (symbol: `{e.symbol}`)" if e.symbol else "") for e in packet.edit]
     if packet.create:
         lines.append("Create:")
         lines += [f"- `{path}`" for path in packet.create]
