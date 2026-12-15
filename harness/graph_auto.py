@@ -198,9 +198,9 @@ def assess(repo_root: Path) -> tuple[bool, str, str | None, str | None]:
         if graph_location.load_graph_metadata(graph_path) is None:
             return True, "invalid", None, head
         return False, "unknown", None, head
-    if not head.startswith(built) and not built.startswith(head):
-        return True, "stale", built, head
-    return False, "current", built, head
+    if head.startswith(built) or built.startswith(head) or graph_location.verified_commit(graph_path) == head:
+        return False, "current", built, head
+    return True, "stale", built, head
 
 
 # --- request side -------------------------------------------------------------------------
@@ -820,6 +820,24 @@ def _trim_log(log_path: Path) -> None:
         log.warning("could not trim %s: %s", log_path, exc)
 
 
+def _note_verified(repo_root: Path, head: str) -> None:
+    """After a refresh that succeeded: if graphify left an older stamp, note the commit it checked.
+
+    Only when HEAD is still the commit the refresh was asked for, since one
+    made meanwhile may hold files graphify had already read.
+    """
+    graph_path = repo_root / graph_location.GRAPH_RELATIVE_PATH
+    built = read_built_commit(graph_path)
+    if built is None or head.startswith(built) or built.startswith(head):
+        return
+    if graph_location.git_head(repo_root) != head:
+        return
+    try:
+        graph_location.record_verified(graph_path, head)
+    except OSError as exc:
+        log.warning("could not note the commit the graph was checked at: %s", exc)
+
+
 def _run_worker(
     repo_root: Path, runner: Callable[[Path], str | None], now: float | None, key: str | None,
 ) -> int:
@@ -844,6 +862,7 @@ def _run_worker(
         })
         try:
             index = runner(repo_root) or "skipped"
+            _note_verified(repo_root, key)
         except (Exception, SystemExit) as exc:  # noqa: BLE001 -- recorded, not raised
             error = _one_line(exc)
         finished = time.time() if now is None else now

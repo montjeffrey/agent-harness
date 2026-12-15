@@ -91,8 +91,11 @@ def _linked_worktree(primary: Path, user_scope: bool) -> str | None:
     graph = primary / graph_location.GRAPH_RELATIVE_PATH
     if user_scope or not graph.exists():
         return None
+    verified = graph_location.verified_commit(graph)
     built = graph_auto.read_built_commit(graph)
     at = built[:12] if built else "an unknown commit"
+    if verified:
+        at += f" and is current for {verified[:12]}"
     query = _quote_for_display(str(HARNESS_ROOT / "harness" / "graph_query.py"))
     return (
         f"{lead}It was built at {at}; query it with: "
