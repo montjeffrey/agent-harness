@@ -597,6 +597,24 @@ def record_handoff_start(project_root: Path, session_id: str) -> bool:
         return False
 
 
+def navigation_hint(project_root: Path) -> str:
+    """The graph tools pointer, only where a code graph exists.
+
+    A file-existence walk to the repository boundary -- no git, no graph
+    load -- so it costs nothing measurable at session start, and a
+    repository without a graph is never told about tools that cannot answer.
+    """
+    try:
+        _harness()
+        from harness import graph_location
+
+        if graph_location.find_graph_in_repo(project_root) is None:
+            return ""
+        return graph_location.NAV_HINT
+    except Exception:  # noqa: BLE001 -- see rule 1 in the module docstring
+        return ""
+
+
 def start_daily_telemetry() -> bool:
     """Start the once-a-day background telemetry `collect`, if it is due.
 
@@ -651,7 +669,7 @@ def main(argv: list[str] | None = None) -> int:
                 pass
             record_handoff_start(root, session_id)
         start_daily_telemetry()
-        text = emit(root, session_id)
+        text = emit(root, session_id) + navigation_hint(root)
         if text:
             sys.stdout.write(text)
     except Exception:  # noqa: BLE001 -- see rule 1 in the module docstring

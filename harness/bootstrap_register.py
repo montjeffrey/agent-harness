@@ -85,6 +85,10 @@ HOOK_SPECS: tuple[HookSpec, ...] = (
         matcher="Edit|MultiEdit|Write|NotebookEdit",
         timeout=10,
     ),
+    # The graph's answer beside a Grep for a symbol. User scope because it
+    # is silent wherever there is no graph, and the user-scope install is
+    # the common one; it only adds context, never denies.
+    HookSpec(event="PostToolUse", script="hooks/claude/grep_graph_hint.py", matcher="Grep", timeout=10),
     # Progress capture. Stop fires once per turn, so work survives a crash or
     # a quota kill mid-session; SessionEnd sweeps up commits made after the
     # last turn. The same script handles both and is idempotent, so the pair
