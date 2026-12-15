@@ -53,6 +53,17 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
   `AGENT_HARNESS_HANDOFF_MAX_CHARS`, 0 disables) after the table of contents,
   which no longer lists those ids. Registered at user scope and in the
   project settings fragment.
+- Automatic code graph refresh, off by default (`harness/graph_auto.py enable`,
+  or `AGENT_HARNESS_GRAPH_AUTO=1`). When the SessionStart graph check finds the
+  graph stale, corrupt or missing, it starts one detached `graphify update` and
+  says so in one line. No hosted model is called, and variables with
+  credential-like names are not passed on. Only primary checkouts of enrolled
+  repositories are refreshed, one at a time per machine, on half the cores
+  unless `GRAPHIFY_MAX_WORKERS` is set; on a large repository an update can
+  take as long as a full build. A linked worktree never builds and is pointed
+  at the primary checkout's graph. Failed attempts rest for an hour. State,
+  lock and log live in `~/.agent-harness/graph-auto/`. With it off, the check
+  reports exactly as before.
 
 - Cross-machine usage benchmarking (see
   `docs/benchmarks/2026-10-14-usage-baseline.md`). Telemetry schema 2 adds
