@@ -18,9 +18,9 @@ import re
 import shlex
 import sys
 import unicodedata
-from collections.abc import Collection
+from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass, replace
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 from harness import work
@@ -29,16 +29,22 @@ from harness.work import WorkError
 SCHEMA = 1
 RENDER_BUDGET = 6000
 MAX_FILE_BYTES = 1024 * 1024
+MAX_PACKETS = 200
 _ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 _SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _LINES = re.compile(r"([1-9][0-9]{0,8})(?:-([1-9][0-9]{0,8}))?")
-# The plan id is a folder name, and Windows treats these as devices in any
-# folder, with or without an extension.
+# Windows treats these as devices in any folder, with or without an extension.
 _DEVICE_NAMES = frozenset(
     {"con", "prn", "aux", "nul"}
     | {f"com{n}" for n in range(1, 10)}
     | {f"lpt{n}" for n in range(1, 10)}
 )
+
+# Characters that reorder text or take no space: a name holding one can look
+# like another name. Joiners stay legal in prose, where emoji and some scripts
+# need them.
+_DECEPTIVE = frozenset("\u200b\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\ufeff")
+_LINK_MODES = {"120000": "a symbolic link", "160000": "a submodule"}
 
 # What `new` writes where the planner has to fill something in.
 _UNFINISHED = "TODO"
@@ -166,6 +172,8 @@ def _bad_text(value: object) -> str | None:
         return "must not be blank"
     if any(unicodedata.category(ch) in ("Cc", "Zl", "Zp") for ch in value):
         return "must be one line with no control characters"
+    if any(ch in _DECEPTIVE or unicodedata.category(ch) == "Cs" for ch in value):
+        return "must not hold an invisible or direction-changing character"
     if value.strip() == _UNFINISHED or value.startswith(f"{_UNFINISHED}:"):
         return f"still holds the skeleton's {_UNFINISHED}"
     return None
@@ -174,9 +182,41 @@ def _bad_text(value: object) -> str | None:
 def _bad_code(value: object) -> str | None:
     """``_bad_text``, for a value the rendering puts in a code span."""
     reason = _bad_text(value)
-    if reason is None and "`" in str(value):
+    if reason is not None:
+        return reason
+    if "`" in str(value):
         return "must not contain a backtick"
-    return reason
+    if any(unicodedata.category(ch) in ("Cf", "Co") for ch in str(value)):
+        return "must not hold an invisible or direction-changing character"
+    return None
+
+
+def _bad_path(path: str) -> str | None:
+    """Why a normalised path would name something else, or nothing, on another system."""
+    if any(ch in '<>"|' for ch in path):
+        return 'holds a character that is not allowed in file names on Windows (<>"|)'
+    for part in path.split("/"):
+        lowered = part.lower()
+        if part[-1] in ". ":
+            return f"{part!r} ends in a dot or a space, which Windows drops"
+        # `git~1` is the short name Windows gives `.git`.
+        if lowered == ".git" or re.fullmatch(r"git~[0-9]+", lowered):
+            return f"{part!r} is git's own folder"
+        if lowered.split(".")[0].rstrip() in _DEVICE_NAMES:
+            return f"{part!r} is a reserved device name on Windows"
+    return None
+
+
+def _path_key(path: str) -> str:
+    """One key for every spelling that some file system treats as the same file."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", path).casefold())
+
+
+def _parents(path: str) -> Iterator[str]:
+    """The folders above ``path``, nearest first."""
+    while "/" in path:
+        path = path.rpartition("/")[0]
+        yield path
 
 
 def _bad_id(value: object) -> str | None:
@@ -224,12 +264,10 @@ class _Ctx:
         return str(value)
 
     def texts(self, value: object, field: str, *, minimum: int = 0, code: bool = False) -> tuple[str, ...]:
-        if not isinstance(value, list):
-            self.add(field, "must be a list")
-            return ()
-        if len(value) < minimum:
-            self.add(field, f"needs at least {minimum} entr{'y' if minimum == 1 else 'ies'}")
-        items = [self.text(item, f"{field}[{n}]", code=code) for n, item in enumerate(value)]
+        items = [
+            self.text(item, f"{field}[{n}]", code=code)
+            for n, item in enumerate(_list_of(self, value, field, minimum))
+        ]
         return tuple(item for item in items if item is not None)
 
     def path(self, value: object, field: str) -> str | None:
@@ -242,10 +280,15 @@ class _Ctx:
             self.add(field, "must not contain ':' (not a repository-relative path)")
             return None
         try:
-            return work.normalize_paths([text])[0]
+            path = work.normalize_paths([text])[0]
         except WorkError as exc:
             self.add(field, str(exc))
             return None
+        reason = _bad_path(path)
+        if reason:
+            self.add(field, reason)
+            return None
+        return path
 
     def command(self, value: object, field: str) -> tuple[str, ...]:
         if not isinstance(value, list) or not value:
@@ -266,10 +309,12 @@ class _Ctx:
         return str(value)
 
 
-def _list_of(ctx: _Ctx, value: object, field: str) -> list[Any]:
+def _list_of(ctx: _Ctx, value: object, field: str, minimum: int = 0) -> list[Any]:
     if not isinstance(value, list):
         ctx.add(field, "must be a list")
         return []
+    if len(value) < minimum:
+        ctx.add(field, f"needs at least {minimum} entr{'y' if minimum == 1 else 'ies'}")
     return value
 
 
@@ -320,10 +365,8 @@ def _parse_red_test(ctx: _Ctx, raw: object) -> RedTest | None:
 
 
 def _parse_checks(ctx: _Ctx, raw: object) -> tuple[CheckCommand, ...]:
-    if isinstance(raw, list) and not raw:
-        ctx.add("checks", "needs at least 1 entry")
     out: list[CheckCommand] = []
-    for n, item in enumerate(_list_of(ctx, raw, "checks")):
+    for n, item in enumerate(_list_of(ctx, raw, "checks", minimum=1)):
         field = f"checks[{n}]"
         if not ctx.keys(item, field, ("command", "expect"), ("command", "expect")):
             continue
@@ -403,6 +446,9 @@ def parse_plan(data: object) -> tuple[Plan | None, list[str], list[Problem]]:
     if "packets" in data and (not isinstance(raw_packets, list) or not raw_packets):
         ctx.add("packets", "must be a list with at least one packet")
         raw_packets = []
+    elif isinstance(raw_packets, list) and len(raw_packets) > MAX_PACKETS:
+        ctx.add("packets", f"has {len(raw_packets)} packets, over {MAX_PACKETS}; split the plan")
+        raw_packets = []
     parsed = [_parse_packet(raw, n, problems) for n, raw in enumerate(raw_packets or [])]
     clean = tuple(p for p, _ in parsed if p is not None)
     declared = [d for _, d in parsed if d is not None]
@@ -480,38 +526,55 @@ def _dependency_problems(plan: Plan, declared: list[str]) -> list[Problem]:
 
 def _claim_problems(packet: Packet) -> list[Problem]:
     problems: list[Problem] = []
-    edits = {e.path for e in packet.edit}
+    edits = {_path_key(e.path) for e in packet.edit}
+    created: set[str] = set()
     for path in packet.create:
-        if path in edits:
+        key = _path_key(path)
+        if key in edits:
             problems.append(Problem(packet.id, "create", f"{path} is in both edit and create"))
+        elif key in created:
+            problems.append(Problem(packet.id, "create", f"{path} is listed twice"))
+        created.add(key)
     red = packet.red_test
-    if red is not None and red.path not in edits and red.path not in packet.create:
+    if red is not None and red.path not in packet.claims:
         problems.append(Problem(packet.id, "red_test.path", f"{red.path} is not in edit or create"))
     return problems
 
 
-def _first_overlap(left: Packet, right: Packet) -> tuple[str, str] | None:
-    for a in left.claims:
-        for b in right.claims:
-            if work.paths_overlap((a.lower(),), (b.lower(),)):
-                return a, b
-    return None
+def _shared_claims(plan: Plan) -> dict[tuple[int, int], tuple[str, str]]:
+    """Packets (by position) whose claims overlap, with the first path each one claims there.
+
+    Looks every claim and its parent folders up in one index, so the cost
+    follows the number of claims and not the number of packet pairs.
+    """
+    owners: dict[str, dict[int, str]] = {}
+    keyed = [[(_path_key(path), path) for path in packet.claims] for packet in plan.packets]
+    for n, claims in enumerate(keyed):
+        for key, path in claims:
+            owners.setdefault(key, {}).setdefault(n, path)
+    shared: dict[tuple[int, int], tuple[str, str]] = {}
+    for n, claims in enumerate(keyed):
+        for key, path in claims:
+            for place in (key, *_parents(key)):
+                for m, other in owners.get(place, {}).items():
+                    if m < n:
+                        shared.setdefault((m, n), (other, path))
+                    elif m > n:
+                        shared.setdefault((n, m), (path, other))
+    return shared
 
 
 def _collision_problems(plan: Plan, ancestors: dict[str, frozenset[str]]) -> list[Problem]:
     problems: list[Problem] = []
-    for n, left in enumerate(plan.packets):
-        for right in plan.packets[n + 1:]:
-            if left.id in ancestors[right.id] or right.id in ancestors[left.id]:
-                continue
-            hit = _first_overlap(left, right)
-            if hit:
-                shared = hit[0] if hit[0] == hit[1] else f"{hit[0]} / {hit[1]}"
-                problems.append(Problem(
-                    left.id, "edit/create",
-                    f"collides with packet {right.id} on {shared}; "
-                    "make one depend on the other or split the files",
-                ))
+    for (m, n), (a, b) in sorted(_shared_claims(plan).items()):
+        left, right = plan.packets[m], plan.packets[n]
+        if left.id in ancestors[right.id] or right.id in ancestors[left.id]:
+            continue
+        problems.append(Problem(
+            left.id, "edit/create",
+            f"collides with packet {right.id} on {a if a == b else f'{a} / {b}'}; "
+            "make one depend on the other or split the files",
+        ))
     return problems
 
 
@@ -541,34 +604,87 @@ def compute_waves(plan: Plan) -> tuple[tuple[str, ...], ...]:
 # ------------------------------------------------------------ repository
 
 
-def _made_upstream(path: str, created: list[str], *, containing: bool) -> bool:
-    for made in created:
-        if path == made or path.startswith(made + "/") or (containing and made.startswith(path + "/")):
-            return True
-    return False
+class _Files:
+    """A set of files with their git modes, found by any spelling of their name."""
+
+    def __init__(self, modes: Mapping[str, str]) -> None:
+        self.modes = modes
+        self.spelling = {_path_key(path): path for path in modes}
+        self.folders: dict[str, str] = {}
+        for path in modes:
+            for parent in _parents(path):
+                key = _path_key(parent)
+                if key in self.folders:
+                    break  # its own parents were added with it
+                self.folders[key] = parent
+
+    def kind(self, path: str) -> str:
+        return _LINK_MODES.get(self.modes[path], "a file")
 
 
-def tree_problems(plan: Plan, files: Collection[str]) -> list[Problem]:
-    """Check every claimed and read path against the files at the plan's base."""
-    folders = {str(parent) for f in files for parent in PurePosixPath(f).parents if str(parent) != "."}
-    present = set(files) | folders
+def _find(layers: tuple[_Files, ...], path: str) -> tuple[str, str] | None:
+    """What is at ``path``: its kind and the name it really has, or None."""
+    key = _path_key(path)
+    for files in layers:
+        if path in files.modes:
+            return files.kind(path), path
+    for files in layers:
+        if key in files.folders:
+            return "a folder", files.folders[key]
+        if key in files.spelling:
+            name = files.spelling[key]
+            return files.kind(name), name
+    return None
+
+
+def _blocked(layers: tuple[_Files, ...], path: str) -> str | None:
+    """A parent of ``path`` that is not a folder: a link there leads out of the tree."""
+    for parent in _parents(path):
+        found = _find(layers, parent)
+        if found and found[0] != "a folder":
+            return f"{path} cannot be inside {found[1]}: {found[1]} is {found[0]}"
+    return None
+
+
+def _edit_problem(layers: tuple[_Files, ...], path: str) -> str | None:
+    blocked, found = _blocked(layers, path), _find(layers, path)
+    if blocked or found is None:
+        return blocked or f"{path} does not exist at base and no packet it depends on creates it"
+    kind, name = found
+    if kind == "a folder":
+        return f"{name} is a folder; list the files to change"
+    if kind != "a file":
+        return f"{name} is {kind}, not a file to edit"
+    return None if name == path else f"{path} is spelled {name} in the repository"
+
+
+def _create_problem(layers: tuple[_Files, ...], path: str) -> str | None:
+    blocked, found = _blocked(layers, path), _find(layers, path)
+    if blocked or found is None:
+        return blocked
+    return f"{found[1]} already exists at base or in a packet it depends on"
+
+
+def _read_problem(layers: tuple[_Files, ...], path: str) -> str | None:
+    blocked, found = _blocked(layers, path), _find(layers, path)
+    if blocked or found is None:
+        return blocked or f"{path} does not exist at base and no packet it depends on creates it"
+    return None
+
+
+def tree_problems(plan: Plan, modes: Mapping[str, str]) -> list[Problem]:
+    """Check every claimed and read path against the base tree: ``modes`` is path to git file mode."""
+    base = _Files(modes)
     ancestors = _ancestors(plan)
     by_id = {p.id: p for p in plan.packets}
     problems: list[Problem] = []
     for packet in plan.packets:
-        made = [c for a in ancestors[packet.id] if a in by_id for c in by_id[a].create]
-        for edit in packet.edit:
-            if edit.path in folders:
-                problems.append(Problem(packet.id, "edit", f"{edit.path} is a folder; list the files to change"))
-            elif edit.path not in present and not _made_upstream(edit.path, made, containing=False):
-                problems.append(Problem(packet.id, "edit", f"{edit.path} does not exist at base and no packet it depends on creates it"))
-        for path in packet.create:
-            if path in present or path in made:
-                where = "at base" if path in present else "in a packet it depends on"
-                problems.append(Problem(packet.id, "create", f"{path} already exists {where}"))
-        for ref in packet.read:
-            if ref.path not in present and not _made_upstream(ref.path, made, containing=True):
-                problems.append(Problem(packet.id, "read", f"{ref.path} does not exist at base and no packet it depends on creates it"))
+        made = (path for a in ancestors[packet.id] if a in by_id for path in by_id[a].create)
+        layers = (base, _Files(dict.fromkeys(made, "100644")))
+        found = [("edit", _edit_problem(layers, e.path)) for e in packet.edit]
+        found += [("create", _create_problem(layers, path)) for path in packet.create]
+        found += [("read", _read_problem(layers, ref.path)) for ref in packet.read]
+        problems.extend(Problem(packet.id, field, message) for field, message in found if message)
     return problems
 
 
@@ -576,8 +692,12 @@ def _repo_problems(plan: Plan, root: Path) -> list[Problem]:
     sha = work._commit_sha(root, plan.base)
     if sha is None:
         return [Problem("plan", "base", f"{plan.base} is not a commit in this repository")]
-    listing = work._git(root, "ls-tree", "-r", "--name-only", "-z", sha)
-    return tree_problems(plan, [name for name in listing.split("\0") if name])
+    modes: dict[str, str] = {}
+    for entry in work._git(root, "ls-tree", "-r", "-z", sha).split("\0"):
+        about, tab, path = entry.partition("\t")
+        if tab:
+            modes[path] = about.split(" ", 1)[0]
+    return tree_problems(plan, modes)
 
 
 # ------------------------------------------------------------- rendering
@@ -630,8 +750,7 @@ def _render_with(plan: Plan, packet: Packet, kept: int) -> str:
         "if this packet is wrong or cannot be done as written, stop and say so.",
         "",
         f"Goal: {packet.goal}",
-        f"Base: `{plan.base}`",
-        "Depends on: " + (", ".join(packet.depends_on) or "none"),
+        f"Base: `{plan.base}`" + (f" plus the finished work of {', '.join(packet.depends_on)}" if packet.depends_on else ""),
         "",
         *_files_section(packet),
     ]
@@ -655,14 +774,10 @@ def render_packet(plan: Plan, packet: Packet) -> Rendered:
     full = _render_with(plan, packet, total)
     if len(full) <= RENDER_BUDGET:
         return Rendered(full, 0)
-    low, high = 0, total - 1  # the largest count of kept entries that fits
-    while low < high:
-        mid = (low + high + 1) // 2
-        if len(_render_with(plan, packet, mid)) <= RENDER_BUDGET:
-            low = mid
-        else:
-            high = mid - 1
-    return Rendered(_render_with(plan, packet, low), total - low)
+    kept = 0
+    while len(_render_with(plan, packet, kept + 1)) <= RENDER_BUDGET:
+        kept += 1
+    return Rendered(_render_with(plan, packet, kept), total - kept)
 
 
 def _size_findings(plan: Plan) -> tuple[list[Problem], list[str]]:

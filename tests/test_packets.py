@@ -1031,14 +1031,14 @@ def test_check_refuses_to_create_through_a_link_in_the_repository(
     repo: Path, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     blob = subprocess.run(
-        ["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input="../outside",
-        capture_output=True, text=True, check=True,
-    ).stdout.strip()
+        ["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=b"../outside",
+        capture_output=True, check=True,
+    ).stdout.decode().strip()
     # A tree made by hand: a checkout on Windows cannot always hold a link.
     tree = subprocess.run(
-        ["git", "-C", str(repo), "mktree"], input=f"120000 blob {blob}\tdocs\n",
-        capture_output=True, text=True, check=True,
-    ).stdout.strip()
+        ["git", "-C", str(repo), "mktree"], input=f"120000 blob {blob}\tdocs\n".encode(),
+        capture_output=True, check=True,
+    ).stdout.decode().strip()
     base = _git(repo, "commit-tree", tree, "-m", "link")
     data = _plan(_packet("p1", edit=[], create=["docs/evil.py", "tests/test_p1.py"], read=[]), base=base)
     (tmp_path / "p.json").write_text(json.dumps(data), encoding="utf-8")
