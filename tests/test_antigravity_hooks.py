@@ -150,6 +150,73 @@ def test_session_start_falls_back_to_the_payload_cwd(tmp_path: Path, recorded: d
     assert recorded["emit"][0][0] == project.resolve()
 
 
+def test_session_start_never_treats_the_machine_store_as_a_project(
+    tmp_path: Path, recorded: dict
+) -> None:
+    """``~/.agent-harness`` is the machine store; home is not a project."""
+    home = Path.home()
+    (home / ".agent-harness").mkdir(exist_ok=True)
+    scratch = home / "scratch" / "notes"
+    scratch.mkdir(parents=True)
+
+    memory_context_hook.render({"hookEventName": "SessionStart", "conversationId": ROOT_ID,
+                                "workspacePaths": [str(scratch)]})
+
+    assert recorded["emit"][0][0] == scratch.resolve()
+
+
+def test_session_start_in_the_home_folder_itself_stays_silent(recorded: dict) -> None:
+    """Home's `.agent-harness` is the machine store; home is not an unenrolled project."""
+    (Path.home() / ".agent-harness").mkdir(exist_ok=True)
+
+    out = memory_context_hook.render({"hookEventName": "SessionStart", "conversationId": ROOT_ID,
+                                      "workspacePaths": [str(Path.home())]})
+
+    assert out == {}
+    assert recorded["emit"] == []
+
+
+def test_payload_is_read_as_utf8_whatever_the_console_code_page(monkeypatch) -> None:
+    """agy writes raw UTF-8; Windows Python decodes stdin as cp1252 by default,
+    which turned `café.py` into `cafÃ©.py` and let a claimed edit through."""
+    from hooks.antigravity import _payload
+
+    raw = json.dumps({"toolCall": {"name": "edit_file", "args": {"Path": "C:/Año/café.py"}}},
+                     ensure_ascii=False).encode("utf-8")
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(raw), encoding="cp1252"))
+
+    payload = _payload.read_stdin()
+
+    assert payload["toolCall"]["args"]["Path"] == "C:/Año/café.py"
+
+
+def test_claim_guard_denies_a_claimed_non_ascii_path_end_to_end(tmp_path: Path) -> None:
+    """The real script, fed UTF-8 bytes with no UTF-8 mode forced in its environment."""
+    import os
+
+    from harness import work
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "t@example.test")
+    _git(repo, "config", "user.name", "t")
+    (repo / "café.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "init")
+    work.start(repo, "Other work", "other-session", ["café.py"], now=NOW)
+    payload = _pre_tool("edit_file", {"Path": str(repo / "café.py")}, repo)
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONUTF8", "PYTHONIOENCODING")}
+    script = Path(claim_guard.__file__)
+
+    result = subprocess.run([sys.executable, "-X", "utf8=0", str(script)],
+                            input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                            capture_output=True, env=env, check=False)
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["decision"] == "deny"
+
+
 def test_session_start_without_any_workspace_stays_silent(recorded: dict) -> None:
     """agy runs plugin hooks in the plugin folder, so the process cwd is never the project."""
     assert memory_context_hook.render({"hookEventName": "SessionStart", "conversationId": ROOT_ID}) == {}
@@ -426,19 +493,23 @@ def test_stop_hands_off_the_final_planner_reply(tmp_path: Path, captures: dict) 
     assert captures["handoff"][0][3] == "Both steps are complete."
 
 
-@pytest.mark.parametrize(
-    "extra",
-    [
-        {"continuationActive": True},
-        {"conversationId": SUBAGENT_ID},
-    ],
-)
-def test_stop_skips_continuations_and_subagents(tmp_path: Path, captures: dict, extra: dict) -> None:
+def test_stop_skips_subagents(tmp_path: Path, captures: dict) -> None:
     project = _project(tmp_path)
 
-    assert stop_capture_hook.render(_stop(project, **extra)) == {}
+    assert stop_capture_hook.render(_stop(project, conversationId=SUBAGENT_ID)) == {}
 
     assert captures == {"scan": [], "handoff": []}
+
+
+def test_stop_captures_the_stop_that_ends_a_continued_turn(tmp_path: Path, captures: dict) -> None:
+    """continuationActive stays true for every later Stop of a continued turn,
+    including the one that really ends it, so it is no reason to skip."""
+    project = _project(tmp_path)
+
+    stop_capture_hook.render(_stop(project, continuationActive=True, executionNum=1))
+
+    assert captures["scan"] == [(project.resolve(), ROOT_ID)]
+    assert len(captures["handoff"]) == 1
 
 
 def test_stop_without_a_workspace_does_nothing(captures: dict) -> None:

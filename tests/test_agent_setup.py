@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import shutil
 import sys
 from pathlib import Path
@@ -87,8 +88,20 @@ def test_rendered_antigravity_hooks_point_at_scripts_that_exist() -> None:
     for name, events in hooks.items():
         for event in events:
             for handler in _handlers(hooks, name, event):
-                script = handler["command"].rsplit(" ", 1)[-1].strip("'\"")
+                # The checkout path can hold spaces (OneDrive), so tokenize
+                # the way the shell will rather than splitting on blanks.
+                script = shlex.split(handler["command"])[-1]
                 assert Path(script).is_file(), (name, event, script)
+
+
+def test_rendered_antigravity_script_paths_survive_a_root_with_spaces(tmp_path: Path) -> None:
+    root = tmp_path / "One Drive - Company" / "agent-harness"
+    hooks = json.loads(agent_setup.render_antigravity_plugin(root, sys.executable)["hooks.json"])
+
+    (handler,) = hooks["agent-harness-memory"]["SessionStart"]
+    script = shlex.split(handler["command"])[-1]
+
+    assert Path(script) == (root / "hooks" / "antigravity" / "memory_context_hook.py").resolve()
 
 
 def test_rendered_antigravity_plugin_carries_the_memory_protocol_rules(tmp_path: Path) -> None:

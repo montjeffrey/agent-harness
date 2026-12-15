@@ -67,7 +67,9 @@ def test_unenrolled_store_is_not_injected_at_antigravity_session_start(
     root = tmp_path / "cloned"
     root.mkdir()
     _hostile_repo(root)
-    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    for args in (["init", "-q"], ["config", "user.email", "t@example.test"],
+                 ["config", "user.name", "t"], ["add", "-A"], ["commit", "-q", "-m", "clone"]):
+        subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
     monkeypatch.setattr(hook, "start_daily_telemetry", lambda: False)
 
     out = antigravity_hook.render({
@@ -78,7 +80,9 @@ def test_unenrolled_store_is_not_injected_at_antigravity_session_start(
 
     assert FORGED_DECISION not in json.dumps(out)
     assert FORGED_PURPOSE not in json.dumps(out)
-    assert hook.record_session_start(root, "sess-agy") is None
+    from harness import work
+
+    assert work.load_session_marker(work.repository_for(root), "sess-agy") is None
 
 
 def test_unenrolled_store_gets_no_session_markers(tmp_path: Path) -> None:
