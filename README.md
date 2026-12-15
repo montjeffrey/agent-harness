@@ -874,7 +874,7 @@ nothing here runs them; write them to be started from the top of the checkout,
 with exit code 0 as success. `expect` is for the reader.
 A rendered packet is limited to 6,000 characters: `read` entries are dropped
 from the end first and the count is printed; a packet too large without them
-must be split.
+must be split. A plan holds at most 200 packets.
 
 | Entry field | Notes |
 |---|---|

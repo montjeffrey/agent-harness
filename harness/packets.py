@@ -34,14 +34,12 @@ _LINES = re.compile(r"([1-9][0-9]{0,8})(?:-([1-9][0-9]{0,8}))?")
 # Windows treats these as devices in any folder, with or without an extension.
 _DEVICE_NAMES = frozenset(
     {"con", "prn", "aux", "nul"}
-    | {f"com{n}" for n in range(1, 10)}
-    | {f"lpt{n}" for n in range(1, 10)}
+    | {f"{port}{n}" for port in ("com", "lpt") for n in "123456789\u00b9\u00b2\u00b3"}
 )
 
-# Characters that reorder text or take no space: a name holding one can look
-# like another name. Joiners stay legal in prose, where emoji and some scripts
-# need them.
-_DECEPTIVE = frozenset("\u200b\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\ufeff")
+# The only invisible characters prose may hold: emoji and some scripts need
+# them. Any other can carry text that a model reads and a reviewer cannot see.
+_JOINERS = "\u200c\u200d"
 
 # What `new` writes where the planner has to fill something in.
 UNFINISHED = "TODO"
@@ -161,7 +159,7 @@ def bad_text(value: object) -> str | None:
         return "must not be blank"
     if any(unicodedata.category(ch) in ("Cc", "Zl", "Zp") for ch in value):
         return "must be one line with no control characters"
-    if any(ch in _DECEPTIVE or unicodedata.category(ch) == "Cs" for ch in value):
+    if any(unicodedata.category(ch) in ("Cf", "Cs") and ch not in _JOINERS for ch in value):
         return "must not hold an invisible or direction-changing character"
     if value.strip() == UNFINISHED or value.startswith(f"{UNFINISHED}:"):
         return f"still holds the skeleton's {UNFINISHED}"
