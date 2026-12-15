@@ -37,9 +37,17 @@ _DEVICE_NAMES = frozenset(
     | {f"{port}{n}" for port in ("com", "lpt") for n in "123456789\u00b9\u00b2\u00b3"}
 )
 
-# The only invisible characters prose may hold: emoji and some scripts need
-# them. Any other can carry text that a model reads and a reviewer cannot see.
-_JOINERS = "\u200c\u200d"
+# Invisible characters can carry text that a model reads and a reviewer cannot
+# see. Prose may hold the two kinds that emoji and some scripts need, a
+# variation selector and a joiner, but only one of each in a row.
+_SELECTORS, _JOINERS = "\ufe0e\ufe0f", "\u200c\u200d"
+_JOINED = re.compile(f"[{_SELECTORS}{_JOINERS}]+")
+_ONE_OF_EACH = re.compile(f"[{_SELECTORS}]?[{_JOINERS}]?")
+# Invisible, though Unicode files them under marks, letters and symbols.
+_BLANKS = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2065\u2800\u3164\ufe00-\ufe0d\uffa0\ufff0-\ufff8"
+    "\U000e0000-\U000e0fff]"
+)
 
 # What `new` writes where the planner has to fill something in.
 UNFINISHED = "TODO"
@@ -159,7 +167,11 @@ def bad_text(value: object) -> str | None:
         return "must not be blank"
     if any(unicodedata.category(ch) in ("Cc", "Zl", "Zp") for ch in value):
         return "must be one line with no control characters"
-    if any(unicodedata.category(ch) in ("Cf", "Cs") and ch not in _JOINERS for ch in value):
+    if (
+        any(unicodedata.category(ch) in ("Cf", "Cs") and ch not in _JOINERS for ch in value)
+        or _BLANKS.search(value)
+        or not all(_ONE_OF_EACH.fullmatch(run) for run in _JOINED.findall(value))
+    ):
         return "must not hold an invisible or direction-changing character"
     if value.strip() == UNFINISHED or value.startswith(f"{UNFINISHED}:"):
         return f"still holds the skeleton's {UNFINISHED}"
@@ -173,7 +185,7 @@ def _bad_code(value: object) -> str | None:
         return reason
     if "`" in str(value):
         return "must not contain a backtick"
-    if any(unicodedata.category(ch) in ("Cf", "Co") for ch in str(value)):
+    if _JOINED.search(str(value)) or any(unicodedata.category(ch) == "Co" for ch in str(value)):
         return "must not hold an invisible or direction-changing character"
     return None
 
