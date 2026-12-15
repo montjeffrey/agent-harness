@@ -806,4 +806,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # `python -m` loads this file as `__main__`, while `packets` imports it as
+    # `harness.work`: two copies, and `main` would not catch the other's WorkError.
+    from harness.work import main as packaged_main
+
+    raise SystemExit(packaged_main())
