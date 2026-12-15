@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from harness import packets, work
+from harness import packet_checks, packet_render, packets, work
 
 SHA = "a" * 40
 
@@ -57,11 +57,11 @@ def _tree(files: Any, **modes: str) -> dict[str, str]:
 def _tree_problems(tree: dict[str, str], *pkts: dict[str, Any]) -> list[str]:
     plan, _, problems = packets.parse_plan(_plan(*pkts))
     assert plan is not None and problems == []
-    return [str(p) for p in packets.tree_problems(plan, tree)]
+    return [str(p) for p in packet_checks.tree_problems(plan, tree)]
 
 
 def _problems(data: Any) -> list[str]:
-    return [str(p) for p in packets.analyze(data, None).problems]
+    return [str(p) for p in packet_checks.analyze(data, None).problems]
 
 
 def _has(problems: list[str], *needles: str) -> bool:
@@ -207,7 +207,7 @@ def test_paths_must_be_exact_repository_relative_paths(bad: Any) -> None:
 
 
 def test_paths_are_normalised_so_comparisons_use_one_form() -> None:
-    parsed = packets.analyze(_plan(_packet("p1", edit=[{"path": "src\\a.py"}], create=["./tests/t.py"])), None)
+    parsed = packet_checks.analyze(_plan(_packet("p1", edit=[{"path": "src\\a.py"}], create=["./tests/t.py"])), None)
 
     assert parsed.plan is not None
     assert parsed.plan.packets[0].edit[0].path == "src/a.py"
@@ -351,7 +351,7 @@ def test_waves_hold_packets_whose_dependencies_are_all_earlier() -> None:
         _packet("d", depends_on=["b", "c"]),
     )
 
-    result = packets.analyze(data, None)
+    result = packet_checks.analyze(data, None)
 
     assert result.waves == (("a", "c"), ("b",), ("d",))
 
@@ -363,7 +363,7 @@ def test_packets_in_one_wave_never_share_a_path() -> None:
         _packet("c"),
         _packet("d", depends_on=["b"]),
     )
-    result = packets.analyze(data, None)
+    result = packet_checks.analyze(data, None)
     assert result.problems == ()
     by_id = {p.id: p for p in result.plan.packets}  # type: ignore[union-attr]
 
@@ -379,7 +379,7 @@ def test_packets_in_one_wave_never_share_a_path() -> None:
 
 def test_edit_paths_must_exist_at_base_or_be_created_upstream() -> None:
     files = {"src/p1.py", "src/p2.py"}
-    plan = packets.analyze(
+    plan = packet_checks.analyze(
         _plan(
             _packet("p1", edit=[{"path": "src/missing.py"}], create=[]),
             _packet("p2", edit=[{"path": "src/made.py"}], create=[], depends_on=["p3"]),
@@ -389,7 +389,7 @@ def test_edit_paths_must_exist_at_base_or_be_created_upstream() -> None:
     ).plan
     assert plan is not None
 
-    problems = [str(p) for p in packets.tree_problems(plan, _tree(files))]
+    problems = [str(p) for p in packet_checks.tree_problems(plan, _tree(files))]
 
     assert _has(problems, "p1", "edit", "src/missing.py")
     assert not _has(problems, "p2", "src/made.py")
@@ -397,7 +397,7 @@ def test_edit_paths_must_exist_at_base_or_be_created_upstream() -> None:
 
 def test_create_paths_must_not_exist_at_base_or_upstream() -> None:
     files = {"src/old.py", "src/dir/inner.py"}
-    plan = packets.analyze(
+    plan = packet_checks.analyze(
         _plan(
             _packet("p1", edit=[{"path": "src/old.py"}], create=["src/old.py", "src/dir", "src/fresh.py"]),
             _packet("p2", edit=[{"path": "src/fresh.py"}], create=["src/fresh.py"], depends_on=["p1"]),
@@ -406,7 +406,7 @@ def test_create_paths_must_not_exist_at_base_or_upstream() -> None:
     ).plan
     assert plan is not None
 
-    problems = [str(p) for p in packets.tree_problems(plan, _tree(files))]
+    problems = [str(p) for p in packet_checks.tree_problems(plan, _tree(files))]
 
     assert _has(problems, "p1", "create", "src/old.py", "exists")
     assert _has(problems, "p1", "create", "src/dir", "exists")
@@ -422,7 +422,7 @@ def test_read_paths_may_be_files_directories_or_created_upstream() -> None:
         {"path": "api/nope.py"},
         {"path": "api/new.py"},
     ]
-    plan = packets.analyze(
+    plan = packet_checks.analyze(
         _plan(
             _packet("p1", edit=[{"path": "api/limits.py"}], create=["api/new.py"], read=[]),
             _packet("p2", edit=[{"path": "api/limits.py"}], create=[], depends_on=["p1"], read=reads),
@@ -431,7 +431,7 @@ def test_read_paths_may_be_files_directories_or_created_upstream() -> None:
     ).plan
     assert plan is not None
 
-    problems = [str(p) for p in packets.tree_problems(plan, _tree(files))]
+    problems = [str(p) for p in packet_checks.tree_problems(plan, _tree(files))]
 
     assert _has(problems, "p2", "read", "api/nope.py")
     assert sum("read" in p for p in problems) == 1
@@ -624,11 +624,11 @@ def test_existing_work_commands_still_parse() -> None:
 # -------------------------------------------------------------- rendering
 
 
-def _render(plan_data: dict[str, Any], pid: str = "p1") -> packets.Rendered:
-    result = packets.analyze(plan_data, None)
+def _render(plan_data: dict[str, Any], pid: str = "p1") -> packet_render.Rendered:
+    result = packet_checks.analyze(plan_data, None)
     assert result.plan is not None
     packet = next(p for p in result.plan.packets if p.id == pid)
-    return packets.render_packet(result.plan, packet)
+    return packet_render.render_packet(result.plan, packet)
 
 
 def test_a_packet_renders_every_field() -> None:
@@ -695,7 +695,7 @@ def test_reads_are_dropped_from_the_end_and_the_count_is_always_printed() -> Non
 
     rendered = _render(_plan(_packet("p1", read=reads)))
 
-    assert len(rendered.text) <= packets.RENDER_BUDGET
+    assert len(rendered.text) <= packet_render.RENDER_BUDGET
     assert rendered.omitted > 0
     assert f"{rendered.omitted} more to read left out for size" in rendered.text
     kept = [n for n in range(200) if f"src/read{n:03}.py" in rendered.text]
@@ -720,7 +720,7 @@ def test_a_packet_whose_fixed_part_is_too_big_is_a_problem_that_says_split() -> 
 def test_a_packet_that_fits_with_reads_left_out_gets_a_warning_not_a_problem() -> None:
     reads = [{"path": f"src/read{n:03}.py", "why": "w" * 60} for n in range(200)]
 
-    result = packets.analyze(_plan(_packet("p1", read=reads)), None)
+    result = packet_checks.analyze(_plan(_packet("p1", read=reads)), None)
 
     assert result.problems == ()
     assert any("p1" in w and "left out for size" in w for w in result.warnings)
@@ -729,7 +729,7 @@ def test_a_packet_that_fits_with_reads_left_out_gets_a_warning_not_a_problem() -
 def test_the_rendering_of_every_accepted_packet_fits_the_budget() -> None:
     for count in (0, 5, 40, 120):
         reads = [{"path": f"src/r{n}.py", "lines": "1-9", "why": "why " * 10} for n in range(count)]
-        assert len(_render(_plan(_packet("p1", read=reads))).text) <= packets.RENDER_BUDGET
+        assert len(_render(_plan(_packet("p1", read=reads))).text) <= packet_render.RENDER_BUDGET
 
 
 # ------------------------------------------------------------------- show
@@ -839,7 +839,7 @@ def test_editing_a_folder_is_refused_because_a_packet_names_its_files() -> None:
     plan, _, _ = packets.parse_plan(_plan(_packet("p1", edit=[{"path": "src"}])))
     assert plan is not None
 
-    problems = [str(p) for p in packets.tree_problems(plan, _tree(["src/limits.py"]))]
+    problems = [str(p) for p in packet_checks.tree_problems(plan, _tree(["src/limits.py"]))]
 
     assert _has(problems, "p1", "edit", "src is a folder")
 
@@ -1001,8 +1001,8 @@ def test_a_plan_has_a_packet_limit() -> None:
 
 def test_many_claims_are_compared_without_comparing_every_pair(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = []
-    real = packets._path_key
-    monkeypatch.setattr(packets, "_path_key", lambda path: calls.append(path) or real(path))
+    real = packets.path_key
+    monkeypatch.setattr(packets, "path_key", lambda path: calls.append(path) or real(path))
     pkts = [
         _packet(f"p{n}", edit=[{"path": f"src/p{n}/f{k}.py"} for k in range(50)]) for n in range(20)
     ]

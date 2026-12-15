@@ -768,9 +768,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     finish_p.add_argument("task_id")
     finish_p.add_argument("--session", required=True, help="the session that started the task")
     finish_p.add_argument("--project", default=".", help="repository or directory within it (default: current directory)")
-    from harness import packets  # imported here: packets imports this module
+    from harness import packet_cli  # imported here: packet_cli imports this module
 
-    packets.add_subparser(sub)
+    packet_cli.add_subparser(sub)
     return parser.parse_args(argv)
 
 
@@ -791,9 +791,9 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print("status: success\nsummary: recorded tasks\nnext_actions: finish completed tasks to release path claims\nartifacts:\n" + "\n\n".join(_render_task(task) for task in tasks))
         elif args.command == "packet":
-            from harness import packets
+            from harness import packet_cli
 
-            return packets.run(args)
+            return packet_cli.run(args)
         elif args.command == "diff":
             print(diff(project, args.task_id))
         else:
@@ -806,7 +806,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    # `python -m` loads this file as `__main__`, while `packets` imports it as
+    # `python -m` loads this file as `__main__`, while the packet modules import it as
     # `harness.work`: two copies, and `main` would not catch the other's WorkError.
     from harness.work import main as packaged_main
 
