@@ -8,9 +8,8 @@ portable capabilities inside any project:
    [graphify](https://pypi.org/project/graphifyy/) `graph.json` without ever
    reading the whole file into context.
 2. **An advisory, human-in-the-loop blueprint gate** -- feature-scale changes
-   get a Markdown blueprint (viewable natively in Obsidian if the project
-   root is a vault) that a human is expected to approve before an agent
-   writes code. This is a convention, not a technical control -- the harness
+   get a plain Markdown blueprint that a human is expected to approve before
+   an agent writes code. This is a convention, not a technical control -- the harness
    does not stop an agent from writing code without approval.
 3. **Agent catch-up** -- a compact, marker-delimited instruction block dropped
    into `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` so any agent picks up the
@@ -566,8 +565,8 @@ should:
 1. Copy `docs/vault/templates/feature-blueprint.md` into
    `docs/vault/blueprints/<date>-<slug>.md` and fill it out, using
    `graph_query.py impact <id>` to populate Impacted Files / Blast Radius.
-2. Stop and wait. A human reviews the blueprint (in Obsidian, or any Markdown
-   editor) and sets its `Status:` field to `Approved`.
+2. Stop and wait. A human reviews the blueprint in any Markdown editor and
+   sets its `Status:` field to `Approved`.
 3. The agent re-reads the blueprint before executing -- never trusts a stale
    in-context copy -- and checks off steps as they land.
 
