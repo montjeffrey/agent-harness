@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +47,17 @@ def _plan(*pkts: dict[str, Any], base: str = SHA) -> dict[str, Any]:
         "base": base,
         "packets": list(pkts) or [_packet()],
     }
+
+
+def _tree(files: Any, **modes: str) -> dict[str, str]:
+    """Base files with their git modes; ``modes`` adds entries that are not plain files."""
+    return {**dict.fromkeys(files, "100644"), **modes}
+
+
+def _tree_problems(tree: dict[str, str], *pkts: dict[str, Any]) -> list[str]:
+    plan, _, problems = packets.parse_plan(_plan(*pkts))
+    assert plan is not None and problems == []
+    return [str(p) for p in packets.tree_problems(plan, tree)]
 
 
 def _problems(data: Any) -> list[str]:
@@ -377,7 +389,7 @@ def test_edit_paths_must_exist_at_base_or_be_created_upstream() -> None:
     ).plan
     assert plan is not None
 
-    problems = [str(p) for p in packets.tree_problems(plan, files)]
+    problems = [str(p) for p in packets.tree_problems(plan, _tree(files))]
 
     assert _has(problems, "p1", "edit", "src/missing.py")
     assert not _has(problems, "p2", "src/made.py")
@@ -394,7 +406,7 @@ def test_create_paths_must_not_exist_at_base_or_upstream() -> None:
     ).plan
     assert plan is not None
 
-    problems = [str(p) for p in packets.tree_problems(plan, files)]
+    problems = [str(p) for p in packets.tree_problems(plan, _tree(files))]
 
     assert _has(problems, "p1", "create", "src/old.py", "exists")
     assert _has(problems, "p1", "create", "src/dir", "exists")
@@ -419,7 +431,7 @@ def test_read_paths_may_be_files_directories_or_created_upstream() -> None:
     ).plan
     assert plan is not None
 
-    problems = [str(p) for p in packets.tree_problems(plan, files)]
+    problems = [str(p) for p in packets.tree_problems(plan, _tree(files))]
 
     assert _has(problems, "p2", "read", "api/nope.py")
     assert sum("read" in p for p in problems) == 1
@@ -619,7 +631,7 @@ def _render(plan_data: dict[str, Any], pid: str = "p1") -> packets.Rendered:
     return packets.render_packet(result.plan, packet)
 
 
-def test_a_packet_renders_every_part_of_the_brief() -> None:
+def test_a_packet_renders_every_field() -> None:
     packet = _packet("p2", depends_on=["p1"])
     packet["red_test"]["command"] = ["python", "-m", "pytest", "tests/a b.py", "-q"]
     data = _plan(_packet("p1"), packet)
@@ -784,7 +796,6 @@ def test_output_survives_a_console_that_cannot_encode_the_text(
     repo: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     import io
-    import sys
 
     data = _ready_plan(repo)
     data["packets"][0]["title"] = "Arrow \u2192 and \u0142"
@@ -800,7 +811,7 @@ def test_output_survives_a_console_that_cannot_encode_the_text(
     assert code == 0 and "Arrow \u2192 and \u0142" in raw.getvalue().decode("utf-8")
 
 
-# ------------------------------------------------- found by planning with it
+# ---------------------------------------- leftovers, folders and mix-ups
 
 
 @pytest.mark.parametrize("field, value", [
@@ -828,7 +839,7 @@ def test_editing_a_folder_is_refused_because_a_packet_names_its_files() -> None:
     plan, _, _ = packets.parse_plan(_plan(_packet("p1", edit=[{"path": "src"}])))
     assert plan is not None
 
-    problems = [str(p) for p in packets.tree_problems(plan, ["src/limits.py"])]
+    problems = [str(p) for p in packets.tree_problems(plan, _tree(["src/limits.py"]))]
 
     assert _has(problems, "p1", "edit", "src is a folder")
 
@@ -890,3 +901,158 @@ def test_new_does_not_replace_a_plan_that_appears_meanwhile(
 
     assert code == 2 and "already exists" in err
     assert path.read_text(encoding="utf-8") == "theirs"
+
+
+# -------------------------------------- paths that are not what they look like
+
+
+@pytest.mark.parametrize("path, needle", [
+    ("docs/evil.py", "docs is a symbolic link"),
+    ("vendored/new.py", "vendored is a submodule"),
+    ("src/a.py/inner.py", "src/a.py is a file"),
+    ("readme.md", "README.md already exists"),
+    ("SRC", "src already exists"),
+])
+def test_a_create_path_that_leaves_the_tree_or_lands_on_a_file_is_refused(path: str, needle: str) -> None:
+    tree = _tree(["README.md", "src/a.py"], docs="120000", vendored="160000")
+
+    problems = _tree_problems(tree, _packet("p1", edit=[], create=[path, "tests/test_p1.py"], read=[]))
+
+    assert _has(problems, "p1", "create", needle)
+
+
+@pytest.mark.parametrize("path, needle", [
+    ("docs", "docs is a symbolic link"),
+    ("vendored", "vendored is a submodule"),
+    ("docs/a.py", "docs is a symbolic link"),
+    ("readme.md", "spelled README.md"),
+])
+def test_an_edit_path_must_be_a_plain_file_under_its_own_name(path: str, needle: str) -> None:
+    tree = _tree(["README.md"], docs="120000", vendored="160000")
+
+    assert _has(_tree_problems(tree, _packet("p1", edit=[{"path": path}], read=[])), "p1", "edit", needle)
+
+
+def test_names_that_differ_only_in_case_at_base_are_each_editable() -> None:
+    tree = _tree(["Makefile", "makefile"])
+
+    assert _tree_problems(tree, _packet("p1", edit=[{"path": "makefile"}, {"path": "Makefile"}], read=[])) == []
+
+
+def test_a_file_made_upstream_is_not_a_folder_and_not_made_again() -> None:
+    first = _packet("p1", edit=[], create=["src/new.py", "tests/test_p1.py"], read=[])
+    second = _packet(
+        "p2", edit=[], create=["src/NEW.py", "src/new.py/x.py", "tests/test_p2.py"], read=[], depends_on=["p1"]
+    )
+
+    problems = _tree_problems({}, first, second)
+
+    assert _has(problems, "p2", "src/new.py already exists")
+    assert _has(problems, "p2", "src/new.py is a file")
+
+
+@pytest.mark.parametrize("left, right", [
+    ("src/caf\u00e9.py", "src/cafe\u0301.py"), ("src/stra\u00dfe.py", "src/STRASSE.py"),
+])
+def test_two_spellings_of_one_file_collide(left: str, right: str) -> None:
+    problems = _problems(_plan(_packet("p1", edit=[{"path": left}]), _packet("p2", edit=[{"path": right}])))
+
+    assert _has(problems, "p1", "collides with packet p2")
+
+
+def test_one_file_listed_under_two_spellings_in_one_packet_is_reported() -> None:
+    packet = _packet("p1", edit=[{"path": "src/a.py"}], create=["src/A.py", "tests/test_p1.py"])
+
+    assert _has(_problems(_plan(packet)), "p1", "create", "src/A.py is in both edit and create")
+
+
+@pytest.mark.parametrize("bad, needle", [
+    ("src/x.py.", "ends in a dot or a space"),
+    ("src /x.py", "ends in a dot or a space"),
+    (".git/hooks/post-checkout", "git's own folder"),
+    ("sub/.GIT/config", "git's own folder"),
+    ("git~1/config", "git's own folder"),
+    ("src/nul", "reserved"),
+    ("aux.d/x.py", "reserved"),
+    ('src/a<b>.py', "not allowed"),
+    ("src/a|b.py", "not allowed"),
+    ("src/a\u200b.py", "invisible"),
+    ("src/\u202eyp.txt", "invisible"),
+    ("src/\ue000.py", "invisible"),
+])
+def test_paths_that_mean_something_else_on_another_machine_are_refused(bad: str, needle: str) -> None:
+    assert _has(_problems(_plan(_packet("p1", create=[bad, "tests/test_p1.py"]))), "p1", "create[0]", needle)
+
+
+@pytest.mark.parametrize("bad", ["x\ud800", "a\u202eb", "a\u200bb", "\ufeffa"])
+def test_text_may_not_hold_surrogates_or_direction_marks(bad: str) -> None:
+    assert _has(_problems(_plan(_packet("p1", title=bad))), "p1", "title", "invisible")
+
+
+def test_joined_emoji_in_text_are_fine() -> None:
+    assert _problems(_plan(_packet("p1", title="Ship it \U0001f469\u200d\U0001f4bb"))) == []
+
+
+def test_a_plan_has_a_packet_limit() -> None:
+    many = [_packet(f"p{n}") for n in range(packets.MAX_PACKETS + 1)]
+
+    assert _has(_problems(_plan(*many)), "plan", "packets", str(packets.MAX_PACKETS))
+
+
+def test_many_claims_are_compared_without_comparing_every_pair(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+    real = packets._path_key
+    monkeypatch.setattr(packets, "_path_key", lambda path: calls.append(path) or real(path))
+    pkts = [
+        _packet(f"p{n}", edit=[{"path": f"src/p{n}/f{k}.py"} for k in range(50)]) for n in range(20)
+    ]
+
+    assert _problems(_plan(*pkts)) == []
+    assert len(calls) < 20 * 51 * 10
+
+
+def test_a_dependent_packet_is_told_what_must_be_finished_first() -> None:
+    data = _plan(_packet("p1"), _packet("p2", depends_on=["p1"]))
+
+    assert f"Base: `{SHA}`\n" in _render(data, "p1").text
+    assert f"Base: `{SHA}` plus the finished work of p1\n" in _render(data, "p2").text
+
+
+def test_new_leaves_nothing_behind_when_the_title_cannot_be_written(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, _, err = _run(capsys, "new", "badtitle", "--title", "bad \udcff title", "--project", str(repo))
+
+    assert code == 2 and "invalid title" in err
+    assert not _stored(repo, "badtitle").exists()
+
+
+def test_check_refuses_to_create_through_a_link_in_the_repository(
+    repo: Path, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    blob = subprocess.run(
+        ["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input="../outside",
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    # A tree made by hand: a checkout on Windows cannot always hold a link.
+    tree = subprocess.run(
+        ["git", "-C", str(repo), "mktree"], input=f"120000 blob {blob}\tdocs\n",
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    base = _git(repo, "commit-tree", tree, "-m", "link")
+    data = _plan(_packet("p1", edit=[], create=["docs/evil.py", "tests/test_p1.py"], read=[]), base=base)
+    (tmp_path / "p.json").write_text(json.dumps(data), encoding="utf-8")
+
+    code, out, _ = _run(capsys, "check", "demo-plan", "--file", str(tmp_path / "p.json"), "--project", str(repo))
+
+    assert code == 1 and "docs is a symbolic link" in out
+
+
+def test_running_the_module_directly_reports_errors_the_same_way(repo: Path) -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "harness.work", "packet", "check", "absent", "--project", str(repo)],
+        cwd=Path(work.__file__).resolve().parent.parent, capture_output=True, text=True, check=False,
+    )
+
+    assert result.returncode == 2
+    assert result.stderr.startswith("status: error") and "Traceback" not in result.stderr
