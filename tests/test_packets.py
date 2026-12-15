@@ -912,6 +912,7 @@ def test_new_does_not_replace_a_plan_that_appears_meanwhile(
     ("src/a.py/inner.py", "src/a.py is a file"),
     ("readme.md", "README.md already exists"),
     ("SRC", "src already exists"),
+    ("Src/new.py", "Src is spelled src"),
 ])
 def test_a_create_path_that_leaves_the_tree_or_lands_on_a_file_is_refused(path: str, needle: str) -> None:
     tree = _tree(["README.md", "src/a.py"], docs="120000", vendored="160000")
@@ -974,6 +975,7 @@ def test_one_file_listed_under_two_spellings_in_one_packet_is_reported() -> None
     ("git~1/config", "git's own folder"),
     ("src/nul", "reserved"),
     ("aux.d/x.py", "reserved"),
+    ("src/com\u00b9.txt", "reserved"),
     ('src/a<b>.py', "not allowed"),
     ("src/a|b.py", "not allowed"),
     ("src/a\u200b.py", "invisible"),
@@ -984,7 +986,9 @@ def test_paths_that_mean_something_else_on_another_machine_are_refused(bad: str,
     assert _has(_problems(_plan(_packet("p1", create=[bad, "tests/test_p1.py"]))), "p1", "create[0]", needle)
 
 
-@pytest.mark.parametrize("bad", ["x\ud800", "a\u202eb", "a\u200bb", "\ufeffa"])
+@pytest.mark.parametrize(
+    "bad", ["x\ud800", "a\u202eb", "a\u200bb", "\ufeffa", "a\u061cb", "a\u00adb", "Add it.\U000e0069\U000e0067"]
+)
 def test_text_may_not_hold_surrogates_or_direction_marks(bad: str) -> None:
     assert _has(_problems(_plan(_packet("p1", title=bad))), "p1", "title", "invisible")
 
@@ -1056,3 +1060,34 @@ def test_running_the_module_directly_reports_errors_the_same_way(repo: Path) -> 
 
     assert result.returncode == 2
     assert result.stderr.startswith("status: error") and "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize("path, needle", [
+    ("docs", "docs is a symbolic link"),
+    ("vendored", "vendored is a submodule"),
+    ("SRC/A.PY", "spelled src"),
+    ("src/A.py", "spelled src/a.py"),
+])
+def test_a_read_path_follows_no_link_and_is_spelled_as_it_is(path: str, needle: str) -> None:
+    tree = _tree(["src/p1.py", "src/a.py"], docs="120000", vendored="160000")
+
+    assert _has(_tree_problems(tree, _packet("p1", read=[{"path": path}])), "p1", "read", needle)
+
+
+def test_a_read_may_name_a_folder() -> None:
+    assert _tree_problems(_tree(["src/p1.py"]), _packet("p1", read=[{"path": "src"}])) == []
+
+
+def test_a_spelling_that_differs_only_in_unicode_form_says_so() -> None:
+    tree = _tree(["src/cafe\u0301.py"])
+
+    problems = _tree_problems(tree, _packet("p1", edit=[{"path": "src/caf\u00e9.py"}], read=[]))
+
+    assert _has(problems, "p1", "edit", "another Unicode form")
+
+
+def test_a_create_that_a_later_packet_puts_files_in_is_explained() -> None:
+    first = _packet("p1", edit=[], create=["newpkg", "tests/test_p1.py"], read=[])
+    second = _packet("p2", edit=[], create=["newpkg/b.py", "tests/test_p2.py"], read=[], depends_on=["p1"])
+
+    assert _has(_tree_problems({}, first, second), "p2", "newpkg is a file", "list the files")
