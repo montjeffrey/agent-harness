@@ -14,6 +14,7 @@ where the name appears.
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from collections.abc import Iterable
 from typing import Any
@@ -36,6 +37,11 @@ def sql_name(text: str) -> str:
     return name if not schema or schema in _DEFAULT_SCHEMAS else f"{schema}.{name}"
 
 
+def bare_name(text: str) -> str:
+    """The last part of a SQL name as typed: no schema, quotes or `()`, letter case kept."""
+    return text.strip().removesuffix("()").translate(_QUOTES).rpartition(".")[2].strip()
+
+
 def _is_sql(path: object) -> bool:
     return isinstance(path, str) and path.lower().endswith(".sql")
 
@@ -49,8 +55,22 @@ def _well_formed(nodes: object, edges: object) -> bool:
     )
 
 
-def _is_migration(path: str) -> bool:
-    return any("migrat" in part for part in path.lower().replace("\\", "/").split("/")[:-1])
+def _series(path: str) -> str | None:
+    """The folder whose files are one ordered run of migrations, or None.
+
+    That is the file's own folder, or the one above it for tools that give
+    each migration a numbered folder (`migrations/20250101_init/migration.sql`).
+    """
+    folder = path.replace("\\", "/").rpartition("/")[0]
+    above, _, own = folder.rpartition("/")
+    if above and own[:1].isdigit():
+        folder = above
+    return folder if any("migrat" in part for part in folder.lower().split("/")) else None
+
+
+def _order(path: str) -> list[tuple[int, int | str]]:
+    """Sorts `V2__x.sql` before `V10__x.sql`, and timestamps as they are."""
+    return [(0, int(p)) if p.isdecimal() else (1, p) for p in re.split(r"([0-9]+)", path) if p]
 
 
 def _current(created: list[Node]) -> Node | None:
@@ -62,9 +82,9 @@ def _current(created: list[Node]) -> Node | None:
     live = [n for n in created if not graph_query._is_secondary_path(n["source_file"])] or created
     if len(live) == 1:
         return live[0]
-    folders = {n["source_file"].replace("\\", "/").rpartition("/")[0] for n in live}
-    if len(folders) == 1 and all(_is_migration(n["source_file"]) for n in live):
-        return max(live, key=lambda n: (n["source_file"], n["id"]))
+    series = {_series(n["source_file"]) for n in live}
+    if len(series) == 1 and None not in series:
+        return max(live, key=lambda n: (_order(n["source_file"]), n["id"]))
     return None
 
 
@@ -81,7 +101,7 @@ def _definitions(nodes: list[Node], edges: list[dict]) -> dict[tuple[str, bool],
 
 
 def _uses(nodes: list[Node], edges: list[dict]) -> dict[str, list[str]]:
-    """Where each node without a source file is named, for those SQL files name."""
+    """Where each node without a source file is named, for those only SQL files name."""
     stubs = {
         n["id"] for n in nodes
         if not n.get("source_file") and not n.get("external") and isinstance(n.get("label"), str)
@@ -89,12 +109,16 @@ def _uses(nodes: list[Node], edges: list[dict]) -> dict[str, list[str]]:
     if not stubs:
         return {}
     places: dict[str, list[str]] = defaultdict(list)
+    elsewhere: set[str] = set()
     for e in edges:
-        if _is_sql(e.get("source_file")):
-            for end in (e["source"], e["target"]):
-                if end in stubs:
-                    places[end].append(f"{e['source_file']}:{e.get('source_location') or '?'}")
-    return places
+        for end in (e["source"], e["target"]):
+            if end not in stubs:
+                continue
+            if _is_sql(e.get("source_file")):
+                places[end].append(f"{e['source_file']}:{e.get('source_location') or '?'}")
+            else:
+                elsewhere.add(end)
+    return {nid: found for nid, found in places.items() if nid not in elsewhere}
 
 
 def _unlinked(nodes: list[Node], edges: list[dict], names: set[str]) -> set[str]:
@@ -105,6 +129,20 @@ def _unlinked(nodes: list[Node], edges: list[dict], names: set[str]) -> set[str]
         if n["id"] not in linked and not n.get("source_file") and not n.get("external")
         and isinstance(n.get("label"), str) and sql_name(n["label"]) in names
     }
+
+
+def _distinct(edges: Iterable[dict]) -> list[dict]:
+    """One edge per use: a file naming a table two ways now has the same edge twice."""
+    kept: list[dict] = []
+    seen: set[tuple] = set()
+    for e in edges:
+        if _is_sql(e.get("source_file")):
+            use = (e["source"], e["target"], e.get("relation"), e["source_file"], e.get("source_location"))
+            if use in seen:
+                continue
+            seen.add(use)
+        kept.append(e)
+    return kept
 
 
 def _moved_edge(e: dict, moved: dict[str, str], older: dict[str, str]) -> dict:
@@ -129,8 +167,9 @@ def fold_references(g: Any) -> Any:
     """``g`` with every use of a SQL table on that table's own node; ``g`` itself when it has none.
 
     Adds to the nodes it keeps: `sql_name` on a table or function to look up,
-    `superseded` on an older or test copy of one, and `named_in` on the one
-    row left for a name whose creation is not known.
+    `superseded` on an older or test copy of one, `named_in` on the one row
+    left for a name whose creation is not known, and `folded` with the ids a
+    node now answers for.
     """
     edge_key = next((k for k in graph_query.EDGE_LIST_KEYS if isinstance(g, dict) and k in g), None)
     if edge_key is None or not _well_formed(g.get("nodes"), g[edge_key]):
@@ -144,13 +183,14 @@ def fold_references(g: Any) -> Any:
     notes: dict[str, dict[str, Any]] = {}
     moved: dict[str, str] = {}
     older: dict[str, str] = {}  # an earlier migration's definition: its uses move, the node stays
-    current: dict[tuple[str, bool], str] = {}
+    current: dict[str, str] = {}  # tables only: no use is ever of a function
     for key, group in created.items():
         chosen = _current(group)
         for n in group:
             notes[n["id"]] = {"sql_name": key[0]} if chosen in (None, n) else {"superseded": True}
         if chosen is not None:
-            current[key] = chosen["id"]
+            if not key[1]:
+                current[key[0]] = chosen["id"]
             older.update({
                 n["id"]: chosen["id"] for n in group
                 if n is not chosen and not graph_query._is_secondary_path(n["source_file"])
@@ -160,10 +200,8 @@ def fold_references(g: Any) -> Any:
     for n in nodes:
         if n["id"] in uses:
             name = sql_name(n["label"])
-            target = current.get((name, False)) or (
-                current.get((name, True)) if (name, False) not in created else None)
-            if target:
-                moved[n["id"]] = target
+            if name in current:
+                moved[n["id"]] = current[name]
             else:
                 unresolved[name].append(n["id"])
     for ids in unresolved.values():
@@ -171,8 +209,10 @@ def fold_references(g: Any) -> Any:
         notes[ids[0]] = {"named_in": _named_in(place for i in ids for place in uses[i])}
 
     dropped = moved.keys() | _unlinked(nodes, edges, {name for name, _ in created} | unresolved.keys())
+    for old, new in moved.items():
+        notes.setdefault(new, {}).setdefault("folded", []).append(old)
     return {
         **g,
         "nodes": [{**n, **notes[n["id"]]} if n["id"] in notes else n for n in nodes if n["id"] not in dropped],
-        edge_key: [_moved_edge(e, moved, older) for e in edges],
+        edge_key: _distinct(_moved_edge(e, moved, older) for e in edges),
     }

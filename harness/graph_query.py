@@ -163,8 +163,10 @@ def _match_tier(n: dict, term: str) -> int | None:
     if "sql_name" in n or "named_in" in n:
         from harness import graph_sql
 
-        if graph_sql.sql_name(term) == graph_sql.sql_name(n.get("label") or ""):
-            return 0
+        name = n.get("label") or ""
+        if graph_sql.sql_name(term) == graph_sql.sql_name(name):
+            # Another case is the weaker match here too: `ORDERS` may be a constant.
+            return int(graph_sql.bare_name(term) != graph_sql.bare_name(name))
     raw = _bare_name(n.get("label") or "")
     label = raw.lower()
     # A term copied from a row (`.filter()`, `filter()`) names the same thing.
@@ -309,6 +311,9 @@ def resolve_id(term: str, nodes: dict[str, dict]) -> str:
     containing it), else an ambiguity error listing the best candidates."""
     if term in nodes:
         return term
+    for i, n in nodes.items():
+        if term in n.get("folded", ()):
+            return i
     tiers: dict[int, list[str]] = defaultdict(list)
     for i, n in nodes.items():
         tier = _match_tier(n, term)
