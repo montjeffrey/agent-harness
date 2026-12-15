@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -173,13 +174,14 @@ class _Files:
     def __init__(self, modes: Mapping[str, str]) -> None:
         self.modes = modes
         self.spelling = {packets.path_key(path): path for path in modes}
+        self.folder_names: set[str] = set()
         self.folders: dict[str, str] = {}
         for path in modes:
             for parent in packets.parents(path):
-                key = packets.path_key(parent)
-                if key in self.folders:
+                if parent in self.folder_names:
                     break  # its own parents were added with it
-                self.folders[key] = parent
+                self.folder_names.add(parent)
+                self.folders.setdefault(packets.path_key(parent), parent)
 
     def kind(self, path: str) -> str:
         return _LINK_MODES.get(self.modes[path], "a file")
@@ -191,6 +193,8 @@ def _find(layers: tuple[_Files, ...], path: str) -> tuple[str, str] | None:
     for files in layers:
         if path in files.modes:
             return files.kind(path), path
+        if path in files.folder_names:
+            return "a folder", path
     for files in layers:
         if key in files.folders:
             return "a folder", files.folders[key]
@@ -200,12 +204,26 @@ def _find(layers: tuple[_Files, ...], path: str) -> tuple[str, str] | None:
     return None
 
 
+def _respelled(path: str, name: str) -> str | None:
+    if path == name:
+        return None
+    same = unicodedata.normalize("NFC", path) == unicodedata.normalize("NFC", name)
+    return f"{path} is spelled {name} in the repository" + (" (another Unicode form)" if same else "")
+
+
 def _blocked(layers: tuple[_Files, ...], path: str) -> str | None:
-    """A parent of ``path`` that is not a folder: a link there leads out of the tree."""
+    """A parent of ``path`` that is not a folder of that name: a link there leads
+    out of the tree, and another spelling is a second folder on some systems."""
     for parent in packets.parents(path):
         found = _find(layers, parent)
-        if found and found[0] != "a folder":
-            return f"{path} cannot be inside {found[1]}: {found[1]} is {found[0]}"
+        if found is None:
+            continue
+        kind, name = found
+        if kind != "a folder":
+            hint = "; list the files a packet creates, not their folder" if kind == "a file" else ""
+            return f"{path} cannot be inside {name}: {name} is {kind}{hint}"
+        if _respelled(parent, name):
+            return _respelled(parent, name)
     return None
 
 
@@ -218,7 +236,7 @@ def _edit_problem(layers: tuple[_Files, ...], path: str) -> str | None:
         return f"{name} is a folder; list the files to change"
     if kind != "a file":
         return f"{name} is {kind}, not a file to edit"
-    return None if name == path else f"{path} is spelled {name} in the repository"
+    return _respelled(path, name)
 
 
 def _create_problem(layers: tuple[_Files, ...], path: str) -> str | None:
@@ -232,7 +250,10 @@ def _read_problem(layers: tuple[_Files, ...], path: str) -> str | None:
     blocked, found = _blocked(layers, path), _find(layers, path)
     if blocked or found is None:
         return blocked or f"{path} does not exist at base and no packet it depends on creates it"
-    return None
+    kind, name = found
+    if kind not in ("a file", "a folder"):
+        return f"{name} is {kind}; name the file it leads to"
+    return _respelled(path, name)
 
 
 def tree_problems(plan: Plan, modes: Mapping[str, str]) -> list[Problem]:
