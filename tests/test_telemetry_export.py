@@ -875,8 +875,10 @@ def test_a_salt_that_is_set_without_its_marker_is_reported(monkeypatch: pytest.M
     blocker = tmp_path / "a-file"
     blocker.write_text("", encoding="utf-8")
     monkeypatch.setattr(telemetry_store, "key_salt_marker_path", lambda: blocker / "marker")
-    with pytest.raises(telemetry_store.KeySaltError, match="again") as exc:
+    with pytest.raises(telemetry_store.KeySaltError, match="create it as an empty file") as exc:
         telemetry_store.set_key_salt(SALT_A)
+    assert str(blocker / "marker") in str(exc.value)
+    assert "again" not in str(exc.value)  # a second run reads the salt and would not say that this is still wrong
     assert SALT_A not in str(exc.value)
     assert telemetry_store.key_salt_path().read_text(encoding="utf-8").strip() == SALT_A  # the salt itself is set
 
@@ -1039,3 +1041,12 @@ def test_set_salt_from_stdin_does_not_warn(monkeypatch: pytest.MonkeyPatch, caps
     monkeypatch.setattr("sys.stdin", io.StringIO(SALT_A + "\n"))
     assert telemetry.main(["machine", "--set-salt", "-"]) == 0
     assert "warning" not in capsys.readouterr().err.lower()
+
+
+def test_the_repair_hint_for_a_damaged_salt_keeps_it_off_the_command_line() -> None:
+    path = telemetry_store.key_salt_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("not a salt", encoding="utf-8")
+    with pytest.raises(telemetry_store.KeySaltError) as exc:
+        telemetry_store.key_salt()
+    assert "--set-salt -`" in str(exc.value)
