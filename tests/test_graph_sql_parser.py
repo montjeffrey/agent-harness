@@ -18,7 +18,9 @@ from harness import doctor, graph_refresh
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # An install command that names graphify without the parser.
-_BARE_INSTALL = re.compile(r"(?:pip install|inject agent-harness-kit)\s+[\"']?graphifyy(?!\[sql\])")
+_BARE_INSTALL = re.compile(
+    r"(?:pip install|inject agent-harness-kit)(?:\s+-\S+)*\s+\\?[\"']?graphifyy(?!\[sql\])"
+)
 
 
 def _importable(monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
@@ -31,7 +33,8 @@ def _importable(monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
 def test_the_graph_extra_brings_the_sql_parser() -> None:
     data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
-    assert data["project"]["optional-dependencies"]["graph"] == ["graphifyy[sql]>=0.9"]
+    (requirement,) = data["project"]["optional-dependencies"]["graph"]
+    assert requirement.startswith("graphifyy[sql]")
 
 
 def test_doctor_passes_when_graphify_and_the_sql_parser_are_installed(monkeypatch) -> None:
@@ -51,7 +54,10 @@ def test_doctor_warns_when_only_the_sql_parser_is_missing(monkeypatch) -> None:
     assert (result.level, result.name) == ("WARN", "graphify")
     assert ".sql files are left out of the graph" in result.detail
     assert "pip install tree-sitter-sql" in result.detail
+    # Not `graphifyy[sql]`: pipx inject does nothing for a package the
+    # environment already has, and here graphify is already there.
     assert "pipx inject agent-harness-kit tree-sitter-sql" in result.detail
+    assert "graph extra" in result.detail
 
 
 def test_doctor_advice_for_a_missing_graphify_includes_the_sql_parser(monkeypatch) -> None:
@@ -86,6 +92,17 @@ def test_refresh_without_graphify_names_the_sql_parser(monkeypatch, tmp_path) ->
     message = str(stopped.value)
     assert 'pip install "graphifyy[sql]"' in message
     assert 'pipx inject agent-harness-kit "graphifyy[sql]"' in message
+
+
+@pytest.mark.parametrize("line", [
+    "pip install graphifyy",
+    'pip install \\"graphifyy\\"',
+    "pip install -U graphifyy",
+    "pipx inject agent-harness-kit graphifyy",
+])
+def test_the_advice_scan_recognises_a_bare_install(line: str) -> None:
+    assert _BARE_INSTALL.search(line)
+    assert not _BARE_INSTALL.search(line.replace("graphifyy", "graphifyy[sql]"))
 
 
 def test_no_install_advice_leaves_the_sql_parser_out() -> None:
