@@ -606,3 +606,193 @@ def test_existing_work_commands_still_parse() -> None:
     args = work.parse_args(["list", "--active"])
 
     assert args.command == "list" and args.active
+
+
+# -------------------------------------------------------------- rendering
+
+
+def _render(plan_data: dict[str, Any], pid: str = "p1") -> packets.Rendered:
+    result = packets.analyze(plan_data, None)
+    assert result.plan is not None
+    packet = next(p for p in result.plan.packets if p.id == pid)
+    return packets.render_packet(result.plan, packet)
+
+
+def test_a_packet_renders_every_part_of_the_brief() -> None:
+    packet = _packet("p2", depends_on=["p1"])
+    packet["red_test"]["command"] = ["python", "-m", "pytest", "tests/a b.py", "-q"]
+    data = _plan(_packet("p1"), packet)
+
+    text = _render(data, "p2").text
+
+    for expected in (
+        "# Packet p2",
+        "Something is true afterwards.",
+        SHA,
+        "p1",
+        "`src/p2.py`",
+        "run",
+        "`tests/test_p2.py`",
+        "`src/limits.py`",
+        "10-48",
+        "the limit values",
+        "test_it",
+        "fails: module does not exist",
+        "all pass",
+        "It works",
+        "Everything else",
+        "Commits",
+        "Red output",
+        "Green output",
+        "Changed assertions",
+        "Deviations",
+    ):
+        assert expected in text, expected
+    assert "python -m pytest 'tests/a b.py' -q" in text  # shlex.join, not a shell string of the planner's
+
+
+def test_the_work_only_in_these_files_line_is_near_the_top() -> None:
+    top = _render(_plan()).text.splitlines()[:6]
+
+    assert any("only in the listed files" in line and "stop" in line for line in top)
+
+
+def test_a_packet_without_a_red_test_shows_its_reason() -> None:
+    packet = _packet("p1")
+    del packet["red_test"]
+    packet["no_red_test"] = "documentation only"
+
+    text = _render(_plan(packet)).text
+
+    assert "documentation only" in text and "Red test" in text
+
+
+def test_planner_text_cannot_start_a_heading_or_a_list_item_line() -> None:
+    packet = _packet("p1", goal="# Fake heading", acceptance=["- fake item"], out_of_scope=["## Other"])
+    packet["title"] = "## Title"
+
+    lines = _render(_plan(packet)).text.splitlines()
+
+    assert not [l for l in lines if l.startswith("# Fake") or l.startswith("## Other")]
+    assert not [l for l in lines if l.startswith("- fake")]
+
+
+def test_reads_are_dropped_from_the_end_and_the_count_is_always_printed() -> None:
+    reads = [{"path": f"src/read{n:03}.py", "why": "w" * 60} for n in range(200)]
+
+    rendered = _render(_plan(_packet("p1", read=reads)))
+
+    assert len(rendered.text) <= packets.RENDER_BUDGET
+    assert rendered.omitted > 0
+    assert f"{rendered.omitted} more to read left out for size" in rendered.text
+    kept = [n for n in range(200) if f"src/read{n:03}.py" in rendered.text]
+    assert kept == list(range(len(kept))) and len(kept) + rendered.omitted == 200
+    assert f"src/read{len(kept):03}.py" not in rendered.text
+
+
+def test_no_left_out_line_when_every_read_fits() -> None:
+    rendered = _render(_plan())
+
+    assert rendered.omitted == 0 and "left out for size" not in rendered.text
+
+
+def test_a_packet_whose_fixed_part_is_too_big_is_a_problem_that_says_split() -> None:
+    big = _packet("p9", acceptance=[f"criterion {n} " + "x" * 80 for n in range(80)])
+
+    problems = _problems(_plan(big))
+
+    assert _has(problems, "p9", "6000", "split")
+
+
+def test_a_packet_that_fits_with_reads_left_out_gets_a_warning_not_a_problem() -> None:
+    reads = [{"path": f"src/read{n:03}.py", "why": "w" * 60} for n in range(200)]
+
+    result = packets.analyze(_plan(_packet("p1", read=reads)), None)
+
+    assert result.problems == ()
+    assert any("p1" in w and "left out for size" in w for w in result.warnings)
+
+
+def test_the_rendering_of_every_accepted_packet_fits_the_budget() -> None:
+    for count in (0, 5, 40, 120):
+        reads = [{"path": f"src/r{n}.py", "lines": "1-9", "why": "why " * 10} for n in range(count)]
+        assert len(_render(_plan(_packet("p1", read=reads))).text) <= packets.RENDER_BUDGET
+
+
+# ------------------------------------------------------------------- show
+
+
+def _store(repo_path: Path, plan_id: str, data: dict[str, Any]) -> None:
+    stored = _stored(repo_path, plan_id)
+    stored.parent.mkdir(parents=True, exist_ok=True)
+    stored.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
+def test_show_without_a_packet_lists_packets_and_waves(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    data = _ready_plan(repo)
+    data["packets"].append(_packet("p3", edit=[{"path": "src/limits.py"}], create=["tests/test_p3.py"]))
+    _store(repo, "waves", data)
+
+    code, out, _ = _run(capsys, "show", "waves", "--project", str(repo))
+
+    assert code == 0 and out.startswith("status: success")
+    assert "wave 1: p1, p3" in out and "wave 2: p2" in out
+    assert "Packet p1" in out
+
+
+def test_show_with_a_packet_prints_the_markdown_alone(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    data = _ready_plan(repo)
+    _store(repo, "render", data)
+
+    code, out, _ = _run(capsys, "show", "render", "p2", "--project", str(repo))
+
+    expected = _render(data, "p2").text
+    assert code == 0 and out == expected + "\n"
+    assert "status:" not in out
+
+
+def test_show_refuses_a_plan_with_problems(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    data = _ready_plan(repo)
+    data["packets"][0]["edit"] = [{"path": "src/absent.py"}]
+    _store(repo, "broken", data)
+
+    code, out, _ = _run(capsys, "show", "broken", "p1", "--project", str(repo))
+
+    assert code == 1 and out.startswith("status: problems") and "src/absent.py" in out
+
+
+def test_show_an_unknown_packet_is_a_usage_error(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _store(repo, "known", _ready_plan(repo))
+
+    code, _, err = _run(capsys, "show", "known", "nope", "--project", str(repo))
+
+    assert code == 2 and "nope" in err
+
+
+def test_show_reads_a_file_that_is_not_stored(repo: Path, capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    file = tmp_path / "loose.json"
+    file.write_text(json.dumps(_ready_plan(repo)), encoding="utf-8")
+
+    code, out, _ = _run(capsys, "show", "loose", "p1", "--file", str(file), "--project", str(repo))
+
+    assert code == 0 and out.startswith("# Packet p1")
+
+
+def test_output_survives_a_console_that_cannot_encode_the_text(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import io
+    import sys
+
+    data = _ready_plan(repo)
+    data["packets"][0]["title"] = "Arrow \u2192 and \u0142"
+    file = tmp_path / "unicode.json"
+    file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    raw = io.BytesIO()
+    console = io.TextIOWrapper(raw, encoding="cp1252", errors="strict", newline="")
+    monkeypatch.setattr(sys, "stdout", console)
+
+    code = work.main(["packet", "show", "u", "p1", "--file", str(file), "--project", str(repo)])
+    console.flush()
+
+    assert code == 0 and "Arrow \u2192 and \u0142" in raw.getvalue().decode("utf-8")
