@@ -1108,3 +1108,19 @@ def test_no_run_of_invisible_characters_passes(hidden: str) -> None:
 ], ids=["heart", "heart-on-fire", "skin-tone", "family", "persian", "hebrew", "flag"])
 def test_ordinary_emoji_and_scripts_stay_legal(text: str) -> None:
     assert _problems(_plan(_packet("p1", goal=text))) == []
+
+
+# Unicode's Default_Ignorable_Code_Point property: drawn as nothing at all.
+_IGNORABLE = (
+    (0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F),
+    (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF),
+)
+
+
+def test_every_character_unicode_calls_ignorable_is_covered() -> None:
+    every = [chr(code) for first, last in _IGNORABLE for code in range(first, last + 1)]
+
+    assert [hex(ord(ch)) for ch in every if packets.bad_text(f"a{ch}{ch}b") is None] == []
+    assert [hex(ord(ch)) for ch in every if packets._bad_code(f"a{ch}b") is None] == []
+    assert {ch for ch in every if packets.bad_text(f"a{ch}b") is None} == set("\u200c\u200d\ufe0e\ufe0f")
