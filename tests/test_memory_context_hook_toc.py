@@ -221,3 +221,39 @@ def test_main_tolerates_garbage_on_stdin(project: Path, monkeypatch, capsys) -> 
     monkeypatch.setattr("sys.stdin", io.StringIO("not json"))
     assert hook.main([str(project)]) == 0
     assert "Something recorded." in capsys.readouterr().out
+
+
+# --- the graph navigation hint -----------------------------------------------
+
+
+def _with_graph(root: Path) -> None:
+    (root / ".git").mkdir(exist_ok=True)  # the repository boundary discovery stops at
+    (root / "graphify-out").mkdir()
+    (root / "graphify-out" / "graph.json").write_text('{"nodes": [], "links": []}', encoding="utf-8")
+
+
+def test_a_repository_with_a_graph_is_told_how_to_query_it(project: Path, monkeypatch, capsys) -> None:
+    from harness import graph_location
+
+    _with_graph(project)
+    _add(project, "Something recorded.")
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"cwd": str(project)})))
+    assert hook.main([]) == 0
+    out = capsys.readouterr().out
+    assert "Something recorded." in out
+    assert out.endswith(graph_location.NAV_HINT)
+
+
+def test_no_graph_no_hint(project: Path) -> None:
+    (project / ".git").mkdir()
+    assert hook.navigation_hint(project) == ""
+
+
+def test_the_hint_never_parses_the_graph(project: Path, monkeypatch) -> None:
+    from harness import graph_location
+
+    _with_graph(project)
+    (project / "graphify-out" / "graph.json").write_text("{not json", encoding="utf-8")
+    monkeypatch.setattr(graph_location, "load_graph_metadata",
+                        lambda *a: (_ for _ in ()).throw(AssertionError("parsed the graph")))
+    assert hook.navigation_hint(project) == graph_location.NAV_HINT
