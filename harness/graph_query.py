@@ -97,8 +97,10 @@ def load_graph(graph_path: Path) -> dict:
             f"graph.json at {graph_path} is {size // (1024 * 1024)} MiB, over the "
             f"{MAX_GRAPH_BYTES // (1024 * 1024)} MiB limit; refusing to load it"
         )
+    from harness import graph_sql  # imported here: graph_sql imports this module
+
     with graph_path.open(encoding="utf-8") as fh:
-        return json.load(fh)
+        return graph_sql.fold_references(json.load(fh))
 
 
 def node_line(n: dict, at: str | None = None) -> str:
@@ -110,7 +112,7 @@ def node_line(n: dict, at: str | None = None) -> str:
     community name is deliberately absent: it is a cluster label, and next to
     a symbol it reads as that symbol's class or file.
     """
-    loc = at or f"{n.get('source_file', '?')}:{n.get('source_location', '?')}"
+    loc = at or n.get("named_in") or f"{n.get('source_file', '?')}:{n.get('source_location', '?')}"
     return f"{n.get('label', '') or n['id']}  {loc}  [{n['id']}]"
 
 
@@ -156,7 +158,13 @@ def _match_tier(n: dict, term: str) -> int | None:
     no match. The exact name as typed (`QuerySet` is the class, not the
     `.queryset()` methods), then the exact name in any case, then
     `Class.method`, then a name starting with the term, then a name
-    containing it, then an id or file path containing it."""
+    containing it, then an id or file path containing it. A SQL table or
+    function also answers to its name with or without schema and quotes."""
+    if "sql_name" in n or "named_in" in n:
+        from harness import graph_sql
+
+        if graph_sql.sql_name(term) == graph_sql.sql_name(n.get("label") or ""):
+            return 0
     raw = _bare_name(n.get("label") or "")
     label = raw.lower()
     # A term copied from a row (`.filter()`, `filter()`) names the same thing.
@@ -198,7 +206,8 @@ def _rank_key(n: dict, tier: int, evidence=None) -> tuple:
     tests and vendored code and those before prose, then id for stability."""
     score = evidence[n["id"]].score if evidence and n["id"] in evidence else 0
     path = n.get("source_file") or ""
-    return (tier, -score, not (path and n.get("source_location")), _path_rank(path), n["id"])
+    return (tier, -score, not (path and n.get("source_location")), n.get("superseded", False),
+            _path_rank(path), n["id"])
 
 
 # Edge-list container key: canonical graphify graphs use "links" (matching
@@ -308,7 +317,9 @@ def resolve_id(term: str, nodes: dict[str, dict]) -> str:
     if not tiers:
         raise SystemExit(f"no node matches '{term}' -- try: find {term}")
     best = min(tiers)
-    matches = tiers[best]
+    # An older migration's or a test's copy of a table is not a second answer.
+    matches = [i for i in tiers[best] if not nodes[i].get("superseded")] or tiers[best]
+    matches = [i for i in matches if "named_in" not in nodes[i]] or matches
     if len(matches) == 1:
         return matches[0]
     matches.sort(key=lambda i: _rank_key(nodes[i], best))
@@ -368,7 +379,8 @@ def cmd_find(g: dict, term: str, evidence=None) -> list[str]:
     for n in g["nodes"]:
         tier = _match_tier(n, term)
         if tier is not None:
-            ranked.append((_rank_key(n, tier, evidence), n))
+            # A name the graph has no definition for comes after every hit that has a place.
+            ranked.append((("named_in" in n, *_rank_key(n, tier, evidence)), n))
     ranked.sort(key=lambda kn: kn[0])
     rows: list[str] = []
     for _, node in ranked:
