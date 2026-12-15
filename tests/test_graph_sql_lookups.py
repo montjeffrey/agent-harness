@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from harness import graph_query, graph_sql, mcp_server
+from harness import graph_query, graph_sql, mcp_server, memory_graph
 
 CREATE = "db/migrations/001_create.sql"
 
@@ -238,3 +238,101 @@ def test_the_mcp_tools_give_the_same_answers(
     assert ask("graph_impact").startswith("3 transitive dependent(s) of create_orders:")
     assert ask("graph_node").startswith(f"orders  {CREATE}:L3")
     assert f"orders  {CREATE}:L3" in ask("graph_find").splitlines()[1]
+
+
+# ------------------------------------------------------ beside other symbols
+
+
+def test_a_code_name_typed_exactly_is_not_the_table_in_another_case(orders: _Graph, tmp_path: Path) -> None:
+    orders.node("const", "ORDERS", "web/constants.ts", 8)
+    orders.node("page", "page", "web/page.ts", 2)
+    orders.link("page", "const", "references", "web/page.ts", 2)
+
+    assert orders.ask(tmp_path, "callers", "ORDERS")[0] == "1 dependent(s) of const:"
+    assert "web/constants.ts:L8" in orders.ask(tmp_path, "find", "ORDERS")[1]
+    assert orders.ask(tmp_path, "callers", "orders")[0] == "3 dependent(s) of create_orders:"
+
+
+def test_a_node_other_code_uses_is_not_taken_for_a_table(orders: _Graph, tmp_path: Path) -> None:
+    orders.node("app", "app", "svc/app.py", 1)
+    orders.node("sourceless", "orders")
+    orders.link("app", "sourceless", "calls", "svc/app.py", 1)
+    orders.link("app", "sourceless", "references", "db/migrations/010_x.sql", 4)
+
+    assert orders.ask(tmp_path, "callers", "public.orders")[0] == "3 dependent(s) of create_orders:"
+
+
+def test_a_function_is_not_the_table_a_file_reads(tmp_path: Path) -> None:
+    g = _Graph()
+    g.node("fn", "public.audit_log()", "db/migrations/001_fn.sql", 6)
+    g.use("audit_log", "db/migrations/002_report.sql")
+
+    found = g.ask(tmp_path, "find", "audit_log")
+
+    assert any("named in db/migrations/002_report.sql:L9" in line for line in found)
+    assert g.ask(tmp_path, "callers", "fn")[0] == "0 dependent(s) of fn:"
+
+
+def test_an_id_from_an_earlier_answer_still_works(orders: _Graph, tmp_path: Path) -> None:
+    assert orders.ask(tmp_path, "callers", "db_migrations_002_report_sql_public_orders")[0] == (
+        "3 dependent(s) of create_orders:")
+
+
+def test_one_use_named_two_ways_counts_once(orders: _Graph, tmp_path: Path) -> None:
+    view = "db_migrations_002_report_sql_view"
+    orders.node("bare", "orders")
+    orders.link(view, "bare", "reads_from", "db/migrations/002_report.sql", 9)
+
+    assert any("in-edges: 3 " in line for line in orders.ask(tmp_path, "node", "orders"))
+
+
+@pytest.mark.parametrize("older, newer", [
+    ("db/migration/V2__create.sql", "db/migration/V10__rebuild.sql"),
+    ("prisma/migrations/20250101_init/migration.sql", "prisma/migrations/20250301_rebuild/migration.sql"),
+])
+def test_migration_order_follows_the_tool_that_wrote_them(tmp_path: Path, older: str, newer: str) -> None:
+    g = _Graph()
+    g.node("old", "orders", older, 1)
+    g.node("new", "orders", newer, 1)
+    g.use("orders", "reports/a.sql")
+
+    assert g.ask(tmp_path, "callers", "orders")[0] == "1 dependent(s) of new:"
+
+
+def test_two_databases_under_one_migrations_folder_are_not_one(tmp_path: Path) -> None:
+    g = _Graph()
+    g.node("shop", "items", "db/migrations/shop/001.sql", 1)
+    g.node("stock", "items", "db/migrations/stock/001.sql", 1)
+
+    with pytest.raises(ValueError, match="ambiguous"):
+        g.ask(tmp_path, "callers", "items")
+
+
+@pytest.mark.parametrize("term", ["orders_total", "public.orders_total"])
+def test_memory_notes_count_the_same_dependents(tmp_path: Path, term: str) -> None:
+    g = _Graph()
+    g.node("create", "orders_total", CREATE, 3)
+    g.node("rebuild", "public.orders_total", "db/migrations/009_rebuild.sql", 5)
+    g.node("copy", "orders_total", "db/tests/access.test.sql", 2)
+    g.use("public.orders_total", "db/migrations/002_report.sql")
+    g.use("orders_total", "db/migrations/003_audit.sql")
+    path = tmp_path / "graph.json"
+    path.write_text(json.dumps(g.data()), encoding="utf-8")
+    annotate, _ = memory_graph.build_annotator(tmp_path, graph_path=path, check_health=False)
+    assert annotate is not None
+
+    (note,) = annotate({"summary": f"Never rename `{term}`."})
+
+    assert note["node_id"] == "rebuild" and note["dependents"] == 2
+    assert g.ask(tmp_path, "impact", term)[0] == "2 transitive dependent(s) of rebuild:"
+
+
+def test_a_memory_note_does_not_take_a_code_name_for_a_table(tmp_path: Path) -> None:
+    g = _Graph()
+    g.node("fn", "run_report()", "svc/report.py", 4)
+    path = tmp_path / "graph.json"
+    path.write_text(json.dumps(g.data()), encoding="utf-8")
+    annotate, _ = memory_graph.build_annotator(tmp_path, graph_path=path, check_health=False)
+    assert annotate is not None
+
+    assert annotate({"summary": "Call `main.run_report` first."}) == ()
