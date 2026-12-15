@@ -656,8 +656,8 @@ def _run_local_refresh(repo_root: Path) -> str:
     if not status.available:
         raise RuntimeError(
             f"graphify is not installed or not runnable ({status.error or 'unknown error'}); "
-            "install the `graphifyy` distribution, or with pipx run "
-            "`pipx inject agent-harness-kit graphifyy`"
+            "install the `graphifyy[sql]` distribution, or with pipx run "
+            "`pipx inject agent-harness-kit \"graphifyy[sql]\"`"
         )
     folder = repo_state_dir(repo_root)
     folder.mkdir(parents=True, exist_ok=True)
