@@ -975,13 +975,13 @@ def test_spawn_windows_uses_creation_flags_and_retries_without_breakaway(
 # --- state lives outside the repository; one refresh per machine ---------------------
 
 
-def test_a_refresh_writes_nothing_into_the_output_folder(tmp_path: Path) -> None:
+def test_a_refresh_adds_only_its_note_to_the_output_folder(tmp_path: Path) -> None:
     head = _repo(tmp_path)
     graph = _graph(tmp_path, STALE_BUILT)
     calls: list[Path] = []
     assert _request(tmp_path, calls).decision is Decision.STARTED
     assert graph_auto.run_worker(tmp_path, runner=lambda root: None, now=NOW, key=head) == 0
-    assert sorted(p.name for p in graph.parent.iterdir()) == ["graph.json"]
+    assert sorted(p.name for p in graph.parent.iterdir()) == ["graph.json", graph_location.VERIFIED_NAME]
     assert _state(tmp_path)["head"] == head
 
 
@@ -1630,6 +1630,12 @@ def test_real_spawn_returns_at_once_and_the_worker_records_its_failure(tmp_path:
 # commit changes no structure. The graph is then current under an old stamp.
 
 
+@pytest.fixture
+def repo_root(tmp_path: Path) -> Path:
+    """Not `tmp_path` itself: the test home is in there and would count as an uncommitted change."""
+    return tmp_path / "repo"
+
+
 def _commit_docs(root: Path, text: str = "docs") -> str:
     (root / "NOTES.md").write_text(text, encoding="utf-8")
     _git(root, "add", "NOTES.md")
@@ -1645,90 +1651,90 @@ def _verified_repo(root: Path) -> tuple[Path, str]:
     return graph, head
 
 
-def test_a_refresh_that_changes_nothing_settles_the_commit(tmp_path: Path) -> None:
-    graph, head = _verified_repo(tmp_path)
+def test_a_refresh_that_changes_nothing_settles_the_commit(repo_root: Path) -> None:
+    graph, head = _verified_repo(repo_root)
 
     assert graph_location.verified_commit(graph) == head
-    assert graph_location.report_health(graph, tmp_path) is graph_location.GraphHealth.FRESH
-    outcome = graph_auto.request_refresh(tmp_path, spawn=lambda *_: pytest.fail("no refresh is needed"))
+    assert graph_location.report_health(graph, repo_root) is graph_location.GraphHealth.FRESH
+    outcome = graph_auto.request_refresh(repo_root, spawn=lambda *_: pytest.fail("no refresh is needed"))
     assert outcome.decision is Decision.NOT_NEEDED
 
 
-def test_the_next_commit_needs_its_own_refresh(tmp_path: Path) -> None:
-    graph, _ = _verified_repo(tmp_path)
-    _commit_docs(tmp_path, "more docs")
+def test_the_next_commit_needs_its_own_refresh(repo_root: Path) -> None:
+    graph, _ = _verified_repo(repo_root)
+    _commit_docs(repo_root, "more docs")
     started: list[str] = []
 
-    assert graph_location.report_health(graph, tmp_path) is graph_location.GraphHealth.STALE
-    outcome = graph_auto.request_refresh(tmp_path, spawn=lambda _root, key: started.append(key))
+    assert graph_location.report_health(graph, repo_root) is graph_location.GraphHealth.STALE
+    outcome = graph_auto.request_refresh(repo_root, spawn=lambda _root, key: started.append(key))
     assert outcome.decision is Decision.STARTED and len(started) == 1
 
 
-def test_a_graph_file_that_changed_afterwards_is_judged_by_its_own_stamp(tmp_path: Path) -> None:
-    graph, _ = _verified_repo(tmp_path)
+def test_a_graph_file_that_changed_afterwards_is_judged_by_its_own_stamp(repo_root: Path) -> None:
+    graph, _ = _verified_repo(repo_root)
     graph.write_text(graph.read_text(encoding="utf-8") + "\n", encoding="utf-8")
 
     assert graph_location.verified_commit(graph) is None
-    assert graph_location.report_health(graph, tmp_path) is graph_location.GraphHealth.STALE
+    assert graph_location.report_health(graph, repo_root) is graph_location.GraphHealth.STALE
 
 
-def test_a_commit_made_during_the_refresh_is_not_settled(tmp_path: Path) -> None:
-    graph = _graph(tmp_path, _repo(tmp_path))
-    _commit_docs(tmp_path)
+def test_a_commit_made_during_the_refresh_is_not_settled(repo_root: Path) -> None:
+    graph = _graph(repo_root, _repo(repo_root))
+    _commit_docs(repo_root)
 
     def commits_meanwhile(root: Path) -> None:
         _commit_docs(root, "meanwhile")
 
-    assert graph_auto.run_worker(tmp_path, runner=commits_meanwhile) == 0
+    assert graph_auto.run_worker(repo_root, runner=commits_meanwhile) == 0
 
     assert graph_location.verified_commit(graph) is None
 
 
-def test_a_failed_refresh_settles_nothing(tmp_path: Path) -> None:
-    graph = _graph(tmp_path, _repo(tmp_path))
-    _commit_docs(tmp_path)
+def test_a_failed_refresh_settles_nothing(repo_root: Path) -> None:
+    graph = _graph(repo_root, _repo(repo_root))
+    _commit_docs(repo_root)
 
     def fails(_root: Path) -> None:
         raise RuntimeError("no")
 
-    assert graph_auto.run_worker(tmp_path, runner=fails) == 1
+    assert graph_auto.run_worker(repo_root, runner=fails) == 1
 
     assert graph_location.verified_commit(graph) is None
 
 
-def test_a_graph_graphify_stamped_itself_gets_no_extra_file(tmp_path: Path) -> None:
-    _graph(tmp_path, _repo(tmp_path))
+def test_a_graph_graphify_stamped_itself_gets_no_extra_file(repo_root: Path) -> None:
+    _graph(repo_root, _repo(repo_root))
 
-    assert graph_auto.run_worker(tmp_path, runner=lambda _root: None) == 0
+    assert graph_auto.run_worker(repo_root, runner=lambda _root: None) == 0
 
-    assert [p.name for p in (tmp_path / "graphify-out").iterdir()] == ["graph.json"]
+    assert [p.name for p in (repo_root / "graphify-out").iterdir()] == ["graph.json"]
 
 
 @pytest.mark.parametrize("content", [
     b"", b"not json", b"[]", b'{"commit": 5}', b'{"commit": "x", "size": "1", "mtime_ns": null}', b"\xff" * 9000,
-])
-def test_an_unusable_verified_file_is_ignored(tmp_path: Path, content: bytes) -> None:
-    graph, _ = _verified_repo(tmp_path)
+], ids=["empty", "text", "list", "wrong-type", "wrong-signature", "binary"])
+def test_an_unusable_verified_file_is_ignored(repo_root: Path, content: bytes) -> None:
+    graph, _ = _verified_repo(repo_root)
     (graph.parent / graph_location.VERIFIED_NAME).write_bytes(content)
 
     assert graph_location.verified_commit(graph) is None
 
 
-def test_a_real_graphify_run_after_a_docs_commit_settles_it(tmp_path: Path) -> None:
+def test_a_real_graphify_run_after_a_docs_commit_settles_it(repo_root: Path) -> None:
     """With graphify installed, the case the stub stands for. The first run builds."""
     if not graph_refresh.detect_graphify().available:
         pytest.skip("graphify is not installed here")
-    _repo(tmp_path)
-    (tmp_path / "data.csv").write_text("a\n", encoding="utf-8")
-    _git(tmp_path, "add", "data.csv")
-    _git(tmp_path, "commit", "-q", "-m", "data")
-    assert graph_auto.run_worker(tmp_path) == 0
-    graph = tmp_path / "graphify-out" / "graph.json"
-    (tmp_path / "data.csv").write_text("a\nb\n", encoding="utf-8")
-    _git(tmp_path, "commit", "-qam", "more data")
-    head = _git(tmp_path, "rev-parse", "HEAD")
+    _repo(repo_root)
+    (repo_root / "data.csv").write_text("a\n", encoding="utf-8")
+    _git(repo_root, "add", "data.csv")
+    _git(repo_root, "commit", "-q", "-m", "data")
+    assert graph_auto.run_worker(repo_root) == 0
+    graph = repo_root / "graphify-out" / "graph.json"
+    (repo_root / "data.csv").write_text("a\nb\n", encoding="utf-8")
+    _git(repo_root, "commit", "-qam", "more data")
+    head = _git(repo_root, "rev-parse", "HEAD")
 
-    assert graph_auto.run_worker(tmp_path) == 0
+    assert graph_auto.run_worker(repo_root) == 0
 
     assert graph_auto.read_built_commit(graph) != head
-    assert graph_location.report_health(graph, tmp_path) is graph_location.GraphHealth.FRESH
+    assert graph_location.report_health(graph, repo_root) is graph_location.GraphHealth.FRESH

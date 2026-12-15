@@ -338,8 +338,10 @@ case you can run `python harness/graph_auto.py run <repo-root>` by hand. The
 lock, state and log are kept outside your repositories, in
 `~/.agent-harness/graph-auto/` (`refresh.lock`, and per repository
 `<project-id>/state.json` and `<project-id>/refresh.log`). Inside a repository
-only `graphify-out/` is written: by graphify, and by the update of a semantic
-index that already exists there.
+only `graphify-out/` is written: by graphify, by the update of a semantic
+index that already exists there, and by a small `harness-verified.json` when a
+refresh finds nothing to change. graphify then keeps the older commit in
+`graph.json`, and that file says which commit the graph was checked at.
 
 For a new project, use the repairable one-command route instead of running
 individual graphify steps yourself:
