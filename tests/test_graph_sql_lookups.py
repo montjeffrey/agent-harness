@@ -108,6 +108,32 @@ def test_a_table_rebuilt_by_a_later_migration_resolves_to_the_newest(orders: _Gr
         assert orders.ask(tmp_path, "callers", term)[0] == "3 dependent(s) of rebuild_orders:"
 
 
+def test_uses_of_the_older_definition_count_for_the_newest(orders: _Graph, tmp_path: Path) -> None:
+    orders.node("first_view", "first_view", CREATE, 20)
+    orders.link("first_view", "create_orders", "reads_from", CREATE, 20)
+    orders.link("file", "create_orders", "contains", CREATE, 3)
+    orders.node("rebuild_orders", "public.orders", "db/migrations/009_rebuild.sql", 5)
+    orders.node("test_orders", "orders", "db/tests/access.test.sql", 12)
+    orders.node("test_view", "test_view", "db/tests/access.test.sql", 14)
+    orders.link("test_view", "test_orders", "reads_from", "db/tests/access.test.sql", 14)
+
+    lines = orders.ask(tmp_path, "callers", "orders")
+
+    assert lines[0] == "4 dependent(s) of rebuild_orders:"
+    assert any(f"{CREATE}:L20" in line for line in lines)
+    assert not any("test_view" in line for line in lines)
+
+
+def test_a_use_that_lost_its_link_is_not_a_blank_row(orders: _Graph, tmp_path: Path) -> None:
+    orders.node("unlinked", "public.orders")
+    orders.node("other", "somewhere_else")
+
+    found = orders.ask(tmp_path, "find", "orders")
+
+    assert not any("unlinked" in line for line in found)
+    assert "1 node(s)" in orders.ask(tmp_path, "find", "somewhere_else")[0]
+
+
 def test_a_table_created_by_two_unrelated_files_is_not_guessed(tmp_path: Path) -> None:
     g = _Graph()
     g.node("shop_items", "items", "shop/schema.sql", 1)
