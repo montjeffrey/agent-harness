@@ -222,7 +222,7 @@ def _mark_salt_made(required: bool = False) -> None:
         if required:
             raise KeySaltError(
                 f"the project-key salt is in place, but its marker {marker} could not be written ({exc}); "
-                "run the command again so that a later loss of the salt is noticed"
+                "fix that and create it as an empty file, so that a later loss of the salt is noticed"
             ) from None
 
 
@@ -290,7 +290,7 @@ def _read_key_salt(path: Path) -> bytes | None:
     transient or fixable problem never leads to a new salt being written
     over it. Error text never quotes the file's content.
     """
-    fix = f"fix or replace {path} with `agent-harness-telemetry machine --set-salt` and the salt from another machine"
+    fix = f"fix or replace {path} with `agent-harness-telemetry machine --set-salt -` and the salt from another machine"
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
