@@ -710,6 +710,40 @@ merge, delete branches, or delete worktrees. Use the matching MCP tools
 (`work_start`, `work_status`, `work_diff`, `work_finish`) when the client has
 the harness server registered.
 
+#### Task packets
+
+A planner can split a large change into packets and write them as one JSON
+plan file. `packet check` verifies the plan without a model, the graph or
+memory: every packet is complete, dependencies exist and do not cycle, no two
+independent packets claim overlapping paths (case-insensitively), and the
+paths agree with the files at the plan's base commit. It also prints which
+packets may run in parallel (waves). `packet show` renders one packet as the
+short Markdown document an executor works from.
+
+```bash
+agent-harness-work packet new rate-limit-headers --title "Rate-limit headers"
+agent-harness-work packet check rate-limit-headers   # exit 0 ready, 1 problems, 2 unreadable
+agent-harness-work packet show rate-limit-headers    # packets and waves
+agent-harness-work packet show rate-limit-headers p1-header-helper
+```
+
+`new` writes an unfinished skeleton (so `check` fails on it until it is filled
+in) and never overwrites an existing plan. The plan lives at
+`~/.agent-harness/work/<repository-id>/plans/<plan-id>/plan.json`, outside the
+repository; the planner owns the file and the harness only reads it. Pass
+`--file PATH` to `check` or `show` to use a plan that is not stored yet.
+
+A plan is `{"schema": 1, "id", "title", "base", "packets": [...]}` with `base`
+a full commit sha. A packet has `id`, `title`, `goal`, `checks`
+(`{"command": [...], "expect"}`), `acceptance`, at least one path in `edit`
+(`{"path", "symbol"?}`) or `create`, and either `red_test` (`path`, `names`,
+`command`, `expect`) or `no_red_test` with a one-line reason; `depends_on`,
+`read` (`{"path", "lines"?, "why"?}`) and `out_of_scope` are optional.
+Unknown keys are errors. Commands are lists of strings and are never run.
+A rendered packet is limited to 6,000 characters: `read` entries are dropped
+from the end first and the count is printed; a packet too large without them
+must be split.
+
 | Entry field | Notes |
 |---|---|
 | `id` | `mem-YYYY-MM-DD-NNN`, unique per store |
