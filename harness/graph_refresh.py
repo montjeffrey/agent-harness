@@ -311,9 +311,10 @@ def refresh(repo_root: Path, backend: str, full: bool) -> None:
             # distribution, not the import.
             "graphify is not installed or not runnable "
             f"({status.error or 'unknown error'}). Install it with "
-            "`pip install graphifyy` before refreshing the code graph. "
+            "`pip install \"graphifyy[sql]\"` before refreshing the code graph. "
             "If the harness is installed via pipx, inject it into that "
-            "environment instead: `pipx inject agent-harness-kit graphifyy`."
+            "environment instead: "
+            "`pipx inject agent-harness-kit \"graphifyy[sql]\"`."
         )
 
     if full and backend == AUTO_BACKEND and not has_configured_label_backend(backend):

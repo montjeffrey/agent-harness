@@ -46,8 +46,11 @@ semantic = [
 # `pipx install --force`, which is exactly what re-running bootstrap does, so
 # a machine set up that way would silently lose graph refresh on the next
 # bootstrap.
+# `[sql]` is graphify's own extra for its SQL parser (every 0.9 release has it).
+# Without the parser graphify leaves `.sql` files out of the graph and mentions
+# it only in its build output.
 graph = [
-  "graphifyy>=0.9",
+  "graphifyy[sql]>=0.9",
 ]
 
 [tool.setuptools.packages.find]

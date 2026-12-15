@@ -190,7 +190,8 @@ python harness/doctor.py /path/to/your/project            # same report, standal
 | Target `.claude/settings.json` valid JSON | FAIL | `--hooks` merge would corrupt it |
 | Target dir writable / is a dir | FAIL | install can't proceed |
 | Broken `key_command` in `~/.agent-harness/config.json` | FAIL | graph refresh would fail |
-| graphify importable | WARN | queries work; refresh needs `pip install graphifyy` |
+| graphify importable | WARN | queries work; refresh needs `pip install "graphifyy[sql]"` |
+| graphify's SQL parser importable | WARN | `.sql` files are left out of the graph; `pip install tree-sitter-sql`, then refresh |
 | LLM backend configured (`HARNESS_GRAPH_BACKEND`) | WARN | community names silently degrade without it |
 | git on PATH | WARN | no graph staleness detection |
 | Any agent CLI detected | WARN | harness installs, but nobody's reading it yet |
@@ -294,10 +295,11 @@ agent-harness-enroll /path/to/project
 ```
 
 It initializes memory first, then attempts a local AST graph build, then
-builds the local semantic index when available. A missing `graphifyy` or
-unavailable semantic dependency makes the command return `1` with an
-actionable diagnostic, but leaves memory usable. After installing the missing
-dependency, rerun the exact same command; it is idempotent.
+builds the local semantic index when available. A missing graphify
+(`pip install "graphifyy[sql]"`) or unavailable semantic dependency makes the
+command return `1` with an actionable diagnostic, but leaves memory usable.
+After installing the missing dependency, rerun the exact same command; it is
+idempotent.
 
 The default graph build does not call an LLM. Opt into Graphify's more
 expensive semantic extraction only after explicitly configuring a backend:
@@ -537,8 +539,10 @@ short pointer so the harness content lives in one place.
   from PyPI: both belong to unrelated projects (see the note in the Quickstart)
 - `pytest` for running the test suite (`pip install pytest`, or
   `pip install -e ".[dev]"`)
-- [graphify](https://pypi.org/project/graphify/) installed separately and
-  available as `python -m graphify ...` if you want to build/refresh graphs
+- [graphify](https://pypi.org/project/graphifyy/), available as
+  `python -m graphify ...`, if you want to build/refresh graphs. The `[graph]`
+  extra installs it with its SQL parser; by hand that is
+  `pip install "graphifyy[sql]"`
 - `chromadb>=0.5` (`python -m pip install -e ".[semantic]"` from this checkout) only if you want
   the `search` subcommand -- everything else works without it
 
