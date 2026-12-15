@@ -243,6 +243,17 @@ By default the query CLI walks up from the current working directory looking
 for `graphify-out/graph.json`. Pass `--graph PATH` to point at a specific
 file instead.
 
+**SQL tables.** When the graph covers `.sql` files, a table answers to its
+name with or without schema and quotes (`orders`, `public.orders`), and
+`callers` and `impact` count every SQL file the graph links to it. Tables of
+one name in two schemas stay apart. A table created again in a test gives way
+to the real one, and in a folder of migrations the newest definition stands
+for the table. Where it is not clear which file creates a name, the graph does
+not guess: its uses are one row, after every result that has a place. The graph
+does not hold everything SQL says: row-level security policies are not in it,
+it misses some uses inside function bodies, and it has no links from
+application code to tables. Search the text as well before you change a table.
+
 ### Semantic search (`[semantic]` extra)
 
 `search` adds a ChromaDB-backed semantic query over node text (label,
