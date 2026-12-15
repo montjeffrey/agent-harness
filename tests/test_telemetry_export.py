@@ -541,7 +541,7 @@ def test_export_writes_null_for_legacy_or_plaintext_project_values(tmp_path: Pat
 def test_a_salt_file_with_a_bom_is_read_not_replaced() -> None:
     path = telemetry_store.key_salt_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("﻿" + SALT_A + "\r\n", encoding="utf-8")
+    path.write_text("\ufeff" + SALT_A + "\r\n", encoding="utf-8")
     assert telemetry_store.key_salt() == bytes.fromhex(SALT_A)
 
 

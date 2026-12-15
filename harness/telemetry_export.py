@@ -15,7 +15,7 @@ other machines:
   HMAC-SHA256 under a secret salt kept in ``~/.agent-harness`` and never
   exported, so a reader of the export cannot confirm a guessed project
   name by hashing it. Keys match across machines that share the salt
-  (``machine --show-salt`` / ``--set-salt``). Remote URLs are read from
+  (``machine --show-salt`` / ``--set-salt -``). Remote URLs are read from
   ``.git/config`` directly; no git process is started (a git subprocess
   stalls inside the MCP server, and a hook should not pay for one either).
   Unsalted ``git:``/``dir:`` keys from before the salt are dropped, never

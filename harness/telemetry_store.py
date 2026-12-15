@@ -270,7 +270,7 @@ def parse_key_salt(text: str) -> bytes:
 
     Raises ValueError on anything else. The message never quotes `text`.
     """
-    text = (text or "").lstrip("﻿").strip()
+    text = (text or "").lstrip("\ufeff").strip()
     try:
         salt = bytes.fromhex(text)
     except ValueError:
@@ -404,7 +404,7 @@ def key_salt(create: bool = True) -> bytes | None:
     """This user's project-key salt: 32 random bytes, made once and kept.
 
     Every machine whose exports should group together needs the same salt;
-    copy it with `machine --show-salt` and `machine --set-salt`. Only a
+    copy it with `machine --show-salt` and `machine --set-salt -`. Only a
     salt that never existed is created (when `create` is True). An unusable
     file, a salt that went missing after it was made, and a failed write each
     raise KeySaltError, for readers (`create` False) as well.
