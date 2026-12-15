@@ -22,9 +22,84 @@ def test_rendered_antigravity_plugin_is_complete_and_uses_stdio_mcp(tmp_path: Pa
     assert manifest["name"] == "agent-harness"
     assert mcp["mcpServers"]["agent-harness"]["args"] == ["-P", "-m", "harness.mcp_server"]
     assert "PYTHONPATH" in mcp["mcpServers"]["agent-harness"]["env"]
-    pre_invocation = hooks["agent-harness-memory"]["PreInvocation"]
-    assert pre_invocation[0]["type"] == "command"
-    assert "memory_context_hook.py" in pre_invocation[0]["command"]
+    assert set(hooks) == {
+        "agent-harness-memory",
+        "agent-harness-graph-guard",
+        "agent-harness-claim-guard",
+        "agent-harness-capture",
+    }
+
+
+def _handlers(hooks: dict, name: str, event: str) -> list[dict]:
+    """Flatten one named hook's handlers, grouped (matcher) or flat."""
+    entries = hooks[name][event]
+    return [h for e in entries for h in (e["hooks"] if "hooks" in e else [e])]
+
+
+def test_rendered_antigravity_memory_hook_runs_once_per_session(tmp_path: Path) -> None:
+    hooks = json.loads(agent_setup.render_antigravity_plugin(tmp_path, sys.executable)["hooks.json"])
+
+    assert list(hooks["agent-harness-memory"]) == ["SessionStart"]
+    (handler,) = hooks["agent-harness-memory"]["SessionStart"]
+    assert handler["type"] == "command"
+    assert "matcher" not in handler  # SessionStart is a flat list in agy's schema
+    assert "hooks/antigravity/memory_context_hook.py" in handler["command"]
+
+
+@pytest.mark.parametrize(
+    ("name", "script", "tools", "absent"),
+    [
+        ("agent-harness-graph-guard", "graph_read_guard.py",
+         ["read_file", "view_file"], ["write_file", "run_command"]),
+        ("agent-harness-claim-guard", "claim_guard.py",
+         ["write_file", "edit_file", "write_to_file", "replace_file_content",
+          "multi_replace_file_content"], ["read_file", "run_command"]),
+    ],
+)
+def test_rendered_antigravity_guards_match_the_agy_tool_names(
+    tmp_path: Path, name: str, script: str, tools: list[str], absent: list[str]
+) -> None:
+    import re
+
+    hooks = json.loads(agent_setup.render_antigravity_plugin(tmp_path, sys.executable)["hooks.json"])
+
+    (group,) = hooks[name]["PreToolUse"]
+    pattern = re.compile(f"(?:{group['matcher']})")
+    assert all(pattern.fullmatch(tool) for tool in tools)
+    assert not any(pattern.fullmatch(tool) for tool in absent)
+    (handler,) = group["hooks"]
+    assert f"hooks/antigravity/{script}" in handler["command"]
+    assert handler["timeout"] <= 15
+
+
+def test_rendered_antigravity_capture_runs_on_stop(tmp_path: Path) -> None:
+    hooks = json.loads(agent_setup.render_antigravity_plugin(tmp_path, sys.executable)["hooks.json"])
+
+    (handler,) = _handlers(hooks, "agent-harness-capture", "Stop")
+    assert "hooks/antigravity/stop_capture_hook.py" in handler["command"]
+
+
+def test_rendered_antigravity_hooks_point_at_scripts_that_exist() -> None:
+    hooks = json.loads(
+        agent_setup.render_antigravity_plugin(agent_setup.HARNESS_ROOT, sys.executable)["hooks.json"]
+    )
+
+    for name, events in hooks.items():
+        for event in events:
+            for handler in _handlers(hooks, name, event):
+                script = handler["command"].rsplit(" ", 1)[-1].strip("'\"")
+                assert Path(script).is_file(), (name, event, script)
+
+
+def test_rendered_antigravity_plugin_carries_the_memory_protocol_rules(tmp_path: Path) -> None:
+    files = agent_setup.render_antigravity_plugin(tmp_path, sys.executable)
+
+    rules = files["rules/AGENTS.md"]
+    assert "memory_remember" in rules
+    assert "work_start" in rules
+    # agy caps each rule file at 24 KB and all always-on rules share a
+    # 20,000-token budget; this file must stay a small share of both.
+    assert len(rules.encode("utf-8")) < 4_000
 
 
 def test_antigravity_install_is_idempotent(tmp_path: Path) -> None:
@@ -38,6 +113,7 @@ def test_antigravity_install_is_idempotent(tmp_path: Path) -> None:
 
     assert any("written" in action for action in first)
     assert all("already current" in action for action in second)
+    assert (agent_setup.antigravity_plugin_dir(home) / "rules" / "AGENTS.md").is_file()
 
 
 def test_antigravity_install_refuses_a_foreign_plugin(tmp_path: Path) -> None:
@@ -50,25 +126,10 @@ def test_antigravity_install_refuses_a_foreign_plugin(tmp_path: Path) -> None:
         agent_setup.install_antigravity(tmp_path, sys.executable, dry_run=False, home=home)
 
 
-def test_antigravity_hook_injects_only_on_the_first_invocation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from hooks.antigravity import memory_context_hook as hook
-
-    project = tmp_path / "project"
-    project.mkdir()
-    monkeypatch.setattr(hook.memory_context_hook, "emit", lambda root: f"context for {root}")
-
-    later = hook.render({"invocationNum": 1, "workspacePaths": [str(project)]})
-    first = hook.render({"invocationNum": 0, "workspacePaths": [str(project)]})
-
-    assert later == {}
-    assert first["injectSteps"][0]["ephemeralMessage"].startswith("context for")
-
-
 def test_antigravity_hook_is_silent_without_a_workspace() -> None:
     from hooks.antigravity import memory_context_hook as hook
 
+    assert hook.render({"hookEventName": "SessionStart", "workspacePaths": []}) == {}
     assert hook.render({"invocationNum": 0, "workspacePaths": []}) == {}
 
 
