@@ -225,6 +225,15 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
   to an "Install from source" subsection.
 - `MANIFEST.in`: `install.py` is no longer excluded from the sdist (it's the
   shim described above, and the sdist should contain full source).
+- Telemetry exports key projects with HMAC-SHA256 under a secret per-machine
+  salt (`~/.agent-harness/project-key-salt`) instead of a plain hash, so
+  someone who can read the synced folder cannot confirm a guessed project name.
+  Copy the salt once to each other machine (`agent-harness-telemetry machine
+  --show-salt`, then `--set-salt -`) to keep the same key for the same
+  repository, and upgrade machines that share a folder together: new keys start
+  with `git2:` or `dir2:`, and unsalted keys are dropped from new exports. A
+  salt that goes missing is reported, never silently replaced. The README lists
+  what to purge from the synced folder after upgrading.
 
 ## [0.1.0] - 2026-07-15
 
