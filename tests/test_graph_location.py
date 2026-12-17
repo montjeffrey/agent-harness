@@ -5,7 +5,10 @@ repo-bound discovery and fresh/stale/dirty/invalid health reporting.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -163,7 +166,7 @@ def test_report_health_never_reports_fresh_for_invalid(tmp_path: Path, monkeypat
     out.mkdir()
     graph = out / "graph.json"
     graph.write_text("not json at all", encoding="utf-8")
-    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: False)
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda *_args: False)
     monkeypatch.setattr(graph_location, "git_head", lambda _root: "a" * 40)
     assert graph_location.report_health(graph, tmp_path) != GraphHealth.FRESH
     assert graph_location.report_health(graph, tmp_path) == GraphHealth.INVALID
@@ -171,7 +174,7 @@ def test_report_health_never_reports_fresh_for_invalid(tmp_path: Path, monkeypat
 
 def test_report_health_dirty_when_working_tree_has_changes(tmp_path: Path, monkeypatch) -> None:
     graph = _write_graph(tmp_path, built_at="a" * 40)
-    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: True)
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda *_args: True)
     monkeypatch.setattr(graph_location, "git_head", lambda _root: "a" * 40)
     assert graph_location.report_health(graph, tmp_path) == GraphHealth.DIRTY
 
@@ -181,14 +184,14 @@ def test_report_health_never_reports_fresh_when_dirty(tmp_path: Path, monkeypatc
     even when built_at_commit matches HEAD exactly."""
     head = "a" * 40
     graph = _write_graph(tmp_path, built_at=head)
-    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: True)
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda *_args: True)
     monkeypatch.setattr(graph_location, "git_head", lambda _root: head)
     assert graph_location.report_health(graph, tmp_path) != GraphHealth.FRESH
 
 
 def test_report_health_stale_when_commit_mismatches(tmp_path: Path, monkeypatch) -> None:
     graph = _write_graph(tmp_path, built_at="dead" + "b" * 36)
-    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: False)
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda *_args: False)
     monkeypatch.setattr(graph_location, "git_head", lambda _root: "f" * 40)
     assert graph_location.report_health(graph, tmp_path) == GraphHealth.STALE
 
@@ -196,7 +199,7 @@ def test_report_health_stale_when_commit_mismatches(tmp_path: Path, monkeypatch)
 def test_report_health_fresh_when_clean_and_matching(tmp_path: Path, monkeypatch) -> None:
     head = "ab12cd34" + "0" * 32
     graph = _write_graph(tmp_path, built_at=head[:12])
-    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: False)
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda *_args: False)
     monkeypatch.setattr(graph_location, "git_head", lambda _root: head)
     assert graph_location.report_health(graph, tmp_path) == GraphHealth.FRESH
 
@@ -208,6 +211,12 @@ def _git(cwd: Path, *args: str) -> str:
         stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True, timeout=30,
     )
     return result.stdout.strip()
+
+
+def _git_init_with_file(root: Path, name: str) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    _git(root, "init", "-q")
+    (root / name).write_text("x = 1\n", encoding="utf-8")
 
 
 def _committed_repo(root: Path) -> str:
@@ -283,14 +292,14 @@ def test_report_health_unknown_when_git_state_cannot_be_determined(tmp_path: Pat
 
 def test_report_health_unknown_when_dirty_undetermined_but_head_known(tmp_path: Path, monkeypatch) -> None:
     graph = _write_graph(tmp_path, built_at="a" * 40)
-    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: None)
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda *_args: None)
     monkeypatch.setattr(graph_location, "git_head", lambda _root: "a" * 40)
     assert graph_location.report_health(graph, tmp_path) == GraphHealth.UNKNOWN
 
 
 def test_report_health_unknown_when_dirty_false_but_head_unknown(tmp_path: Path, monkeypatch) -> None:
     graph = _write_graph(tmp_path, built_at="a" * 40)
-    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: False)
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda *_args: False)
     monkeypatch.setattr(graph_location, "git_head", lambda _root: None)
     assert graph_location.report_health(graph, tmp_path) == GraphHealth.UNKNOWN
 
@@ -405,3 +414,263 @@ def test_report_health_closes_stdin_on_every_git_call(
     assert len(recorder.calls) == 2, "report_health should make two git calls"
     for _args, kwargs in recorder.calls:
         assert kwargs["stdin"] is subprocess.DEVNULL
+
+
+# --- untracked files the graph already covers ------------------------------------------------
+#
+# graphify scans the files on disk, not git's index, and records each file it
+# scanned in graphify-out/manifest.json: the modification time it saw, and when
+# it wrote that row. It writes the row after the build, so an edit made while
+# the build ran is recorded as if it had been scanned; only a file that was
+# already old when its row was written is certain to be what the graph holds.
+
+
+def _untracked(root: Path, name: str, text: str = "note\n") -> Path:
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+HOUR = 3600.0
+
+
+def _read_by_graph(graph: Path, names: list[str], *, age: float = 24 * HOUR) -> None:
+    """The manifest graphify leaves, keyed relative to the folder it scanned.
+    Each file was last changed `age` seconds before its row was written."""
+    root = graph.parent.parent
+    now = time.time()
+    rows = {}
+    for name in names:
+        os.utime(root / name, (now - age, now - age))
+        rows[name] = {"mtime": (root / name).stat().st_mtime, "seen": now, "ast_hash": "x"}
+    (graph.parent / "manifest.json").write_text(json.dumps(rows), encoding="utf-8")
+
+
+def _covered_repo(root: Path, names: list[str]) -> Path:
+    head = _committed_repo(root)
+    for name in names:
+        _untracked(root, name)
+    graph = _write_graph(root, built_at=head)
+    _read_by_graph(graph, ["app.py", *names])
+    return graph
+
+
+def test_an_untracked_file_the_graph_read_does_not_make_it_dirty(tmp_path: Path) -> None:
+    graph = _covered_repo(tmp_path, ["docs/plans/01-old.md", "notes/draft.txt"])
+
+    assert graph_location.report_health(graph, tmp_path) == GraphHealth.FRESH
+
+
+def test_an_untracked_file_the_graph_did_not_read_makes_it_dirty(tmp_path: Path) -> None:
+    graph = _covered_repo(tmp_path, ["docs/plans/01-old.md"])
+    _untracked(tmp_path, "docs/plans/02-new.md")
+
+    assert graph_location.report_health(graph, tmp_path) == GraphHealth.DIRTY
+
+
+def test_an_untracked_file_changed_since_the_graph_read_it_makes_it_dirty(tmp_path: Path) -> None:
+    graph = _covered_repo(tmp_path, ["docs/plans/01-old.md"])
+    (tmp_path / "docs/plans/01-old.md").write_text("changed\n", encoding="utf-8")
+
+    assert graph_location.report_health(graph, tmp_path) == GraphHealth.DIRTY
+
+
+def test_a_renamed_untracked_file_makes_it_dirty(tmp_path: Path) -> None:
+    """A rename keeps every timestamp on some systems; the new name is still unread."""
+    graph = _covered_repo(tmp_path, ["old_name.py"])
+    os.replace(tmp_path / "old_name.py", tmp_path / "new_name.py")
+
+    assert graph_location.report_health(graph, tmp_path) == GraphHealth.DIRTY
+
+
+def test_a_file_copied_in_with_an_old_date_makes_it_dirty(tmp_path: Path) -> None:
+    graph = _covered_repo(tmp_path, [])
+    path = _untracked(tmp_path, "imported/old-report.md")
+    os.utime(path, (1_000_000_000, 1_000_000_000))
+
+    assert graph_location.report_health(graph, tmp_path) == GraphHealth.DIRTY
+
+
+def test_a_tracked_change_is_dirty_even_if_the_graph_read_it(tmp_path: Path) -> None:
+    graph = _covered_repo(tmp_path, [])
+    (tmp_path / "app.py").write_text("print('changed')\n", encoding="utf-8")
+    graph.write_text(graph.read_text(encoding="utf-8"), encoding="utf-8")
+    _read_by_graph(graph, ["app.py"])
+
+    assert graph_location.report_health(graph, tmp_path) == GraphHealth.DIRTY
+
+
+def test_without_a_manifest_every_untracked_file_counts(tmp_path: Path) -> None:
+    graph = _covered_repo(tmp_path, ["docs/plans/01-old.md"])
+    (graph.parent / "manifest.json").unlink()
+
+    assert graph_location.report_health(graph, tmp_path) == GraphHealth.DIRTY
+    assert graph_location.git_is_dirty(tmp_path) is True
+
+
+@pytest.mark.parametrize("content", ["", "not json", "[]", '{"a.md": 5}', '{"a.md": {"mtime": "x"}}'])
+def test_an_unusable_manifest_counts_every_untracked_file(tmp_path: Path, content: str) -> None:
+    graph = _covered_repo(tmp_path, ["a.md"])
+    (graph.parent / "manifest.json").write_text(content, encoding="utf-8")
+
+    assert graph_location.report_health(graph, tmp_path) == GraphHealth.DIRTY
+
+
+def test_an_untracked_folder_is_judged_by_the_files_inside_it(tmp_path: Path) -> None:
+    graph = _covered_repo(tmp_path, ["new_pkg/a.py"])
+    _untracked(tmp_path, "new_pkg/deep/b.py")
+
+    assert graph_location.report_health(graph, tmp_path) == GraphHealth.DIRTY
+
+
+def test_an_untracked_nested_repository_counts(tmp_path: Path) -> None:
+    graph = _covered_repo(tmp_path, [])
+    _git_init_with_file(tmp_path / "vendored", "lib.py")
+
+    assert graph_location.report_health(graph, tmp_path) == GraphHealth.DIRTY
+
+
+def test_a_graph_in_a_subfolder_matches_paths_to_its_own_folder(tmp_path: Path) -> None:
+    head = _committed_repo(tmp_path)
+    service = tmp_path / "svc"
+    _untracked(service, "notes/plan.md")
+    graph = _write_graph(service, built_at=head)
+    _read_by_graph(graph, ["notes/plan.md"])
+
+    assert graph_location.report_health(graph, service) == GraphHealth.FRESH
+    _untracked(service, "new_module.py")
+    assert graph_location.report_health(graph, service) == GraphHealth.DIRTY
+
+
+def test_untracked_names_with_spaces_and_non_ascii_letters_are_matched(tmp_path: Path) -> None:
+    graph = _covered_repo(tmp_path, ["docs/plans/my plan \u00e9t\u00e9.md"])
+
+    assert graph_location.report_health(graph, tmp_path) == GraphHealth.FRESH
+
+
+def test_a_real_graphify_build_covers_the_untracked_files_it_read(tmp_path: Path) -> None:
+    """The manifest as graphify really writes it, not as these tests imitate it."""
+    from harness import graph_refresh
+
+    if not graph_refresh.detect_graphify().available:
+        pytest.skip("graphify is not installed here")
+    _committed_repo(tmp_path)
+    (tmp_path / ".git" / "info" / "exclude").write_text("graphify-out/\n", encoding="utf-8")
+    helper = _untracked(tmp_path, "helper.py", "def helper():\n    return 1\n")
+    os.utime(helper, (time.time() - 24 * HOUR, time.time() - 24 * HOUR))
+    subprocess.run(
+        [sys.executable, "-P", "-m", "graphify", "update", str(tmp_path)],
+        cwd=tmp_path, capture_output=True, check=True, timeout=600,
+    )
+    graph = tmp_path / "graphify-out" / "graph.json"
+    rows = json.loads((graph.parent / "manifest.json").read_text(encoding="utf-8"))
+    if "seen" not in rows["helper.py"]:
+        assert graph_location.report_health(graph, tmp_path) == GraphHealth.DIRTY
+        pytest.skip("this graphify does not record when it scanned a file")
+
+    assert graph_location.report_health(graph, tmp_path) == GraphHealth.FRESH
+    _untracked(tmp_path, "later.py", "def later():\n    return 2\n")
+    assert graph_location.report_health(graph, tmp_path) == GraphHealth.DIRTY
+
+
+@pytest.mark.parametrize("age", [0.0, 60.0, 1 * HOUR])
+def test_a_file_changed_shortly_before_it_was_recorded_counts(tmp_path: Path, age: float) -> None:
+    """It may have been edited while the build ran. graphify keeps the row as it
+    is while the file stays unchanged, so later builds do not hide this."""
+    graph = _covered_repo(tmp_path, ["src/victim.py"])
+    _read_by_graph(graph, ["src/victim.py"], age=age)
+
+    assert graph_location.report_health(graph, tmp_path) == GraphHealth.DIRTY
+
+
+@pytest.mark.parametrize("seen", [None, "x", True, 10**400, float("nan")])
+def test_a_row_that_does_not_say_when_it_was_written_counts(tmp_path: Path, seen: object) -> None:
+    graph = _covered_repo(tmp_path, ["a.md"])
+    rows = json.loads((graph.parent / "manifest.json").read_text(encoding="utf-8"))
+    rows["a.md"]["seen"] = seen
+    (graph.parent / "manifest.json").write_text(json.dumps(rows), encoding="utf-8")
+
+    assert graph_location.report_health(graph, tmp_path) == GraphHealth.DIRTY
+
+
+def test_without_a_manifest_new_folders_are_not_listed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The answer is already known, so no second git process is started."""
+    graph = _covered_repo(tmp_path, ["new_pkg/a.py"])
+    (graph.parent / "manifest.json").unlink()
+    calls: list[bool] = []
+    real = graph_location._git_status
+
+    def counted(repo_root, pathspec, every_file=False):  # noqa: ANN001, ANN202
+        calls.append(every_file)
+        return real(repo_root, pathspec, every_file)
+
+    monkeypatch.setattr(graph_location, "_git_status", counted)
+
+    assert graph_location.git_is_dirty(tmp_path, graph) is True
+    assert calls == [False]
+
+
+def test_a_file_graphify_failed_to_parse_counts(tmp_path: Path) -> None:
+    graph = _covered_repo(tmp_path, ["broken.py"])
+    rows = json.loads((graph.parent / "manifest.json").read_text(encoding="utf-8"))
+    rows["broken.py"]["ast_hash"] = ""
+    (graph.parent / "manifest.json").write_text(json.dumps(rows), encoding="utf-8")
+
+    assert graph_location.report_health(graph, tmp_path) == GraphHealth.DIRTY
+
+
+@pytest.mark.parametrize(
+    ("origin", "semantic_hash", "expected"),
+    [
+        ("semantic", "", GraphHealth.DIRTY),
+        ("semantic", "x", GraphHealth.FRESH),
+        ("ast", "", GraphHealth.FRESH),
+        (None, "", GraphHealth.DIRTY),
+    ],
+)
+def test_a_document_whose_model_written_nodes_are_out_of_date_counts(
+    tmp_path: Path, origin: str | None, semantic_hash: str, expected: GraphHealth
+) -> None:
+    """A code-only update records an edited document but keeps the nodes a
+    language model wrote from its old text, and blanks `semantic_hash`."""
+    graph = _covered_repo(tmp_path, ["docs/plan.md"])
+    data = json.loads(graph.read_text(encoding="utf-8"))
+    data["nodes"].append({"id": "plan", "source_file": "docs/plan.md", "_origin": origin})
+    graph.write_text(json.dumps(data), encoding="utf-8")
+    rows = json.loads((graph.parent / "manifest.json").read_text(encoding="utf-8"))
+    rows["docs/plan.md"]["semantic_hash"] = semantic_hash
+    (graph.parent / "manifest.json").write_text(json.dumps(rows), encoding="utf-8")
+
+    assert graph_location.report_health(graph, tmp_path) == expected
+
+
+def test_an_untracked_folder_the_graph_covers_is_clean(tmp_path: Path) -> None:
+    graph = _covered_repo(tmp_path, ["new_pkg/a.py", "new_pkg/deep/b.py"])
+
+    assert graph_location.report_health(graph, tmp_path) == GraphHealth.FRESH
+
+
+def test_a_repository_that_hides_untracked_files_keeps_doing_so(tmp_path: Path) -> None:
+    graph = _covered_repo(tmp_path, [])
+    _git(tmp_path, "config", "status.showUntrackedFiles", "no")
+    _untracked(tmp_path, "scratch/later.md")
+
+    assert graph_location.report_health(graph, tmp_path) == GraphHealth.FRESH
+
+
+def test_a_relative_graph_path_is_matched_like_an_absolute_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    graph = _covered_repo(tmp_path, ["notes/plan.md"])
+    monkeypatch.chdir(tmp_path)
+
+    assert graph_location.report_health(Path("graphify-out/graph.json")) == GraphHealth.FRESH
+
+
+def test_the_safety_gap_is_longer_than_a_background_build_may_run() -> None:
+    from harness import graph_auto
+
+    assert graph_location._LONGEST_BUILD_SECONDS > graph_auto.WORKER_TIMEOUT_SECONDS

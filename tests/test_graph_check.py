@@ -89,7 +89,7 @@ def test_fresh_graph_is_silent(tmp_path: Path, monkeypatch) -> None:
     head = "ab12cd34" + "0" * 32
     _write_graph(tmp_path, built_at=head[:12])  # short prefix of HEAD counts as fresh
     monkeypatch.setattr(graph_location, "git_head", lambda _root: head)
-    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: False)
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda *_args: False)
     assert graph_check.check(tmp_path) is None
 
 
@@ -103,7 +103,7 @@ def test_an_enrolled_repo_with_a_current_graph_is_not_asked_for_its_git_common_d
     _write_graph(tmp_path, built_at=head)
     enrolled.add(tmp_path.resolve())
     monkeypatch.setattr(graph_location, "git_head", lambda _root: head)
-    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: False)
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda *_args: False)
 
     def unexpected(_root: Path) -> Path | None:
         raise AssertionError("an enrolled repository needs no worktree lookup")
@@ -116,7 +116,7 @@ def test_stale_graph_reports_refresh(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv(AUTO_ENV, "0")  # the manual wording applies only when auto-refresh is off
     _write_graph(tmp_path, built_at="dead" + "b" * 36)
     monkeypatch.setattr(graph_location, "git_head", lambda _root: "f" * 40)
-    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: False)
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda *_args: False)
     message = graph_check.check(tmp_path)
     assert message is not None
     assert "STALE" in message
@@ -126,7 +126,7 @@ def test_stale_graph_reports_refresh(tmp_path: Path, monkeypatch) -> None:
 def test_graph_without_commit_field_is_silent(tmp_path: Path, monkeypatch) -> None:
     _write_graph(tmp_path, built_at=None)
     monkeypatch.setattr(graph_location, "git_head", lambda _root: "f" * 40)
-    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: False)
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda *_args: False)
     assert graph_check.check(tmp_path) is None
 
 
@@ -153,7 +153,7 @@ def test_invalid_graph_is_never_reported_fresh(tmp_path: Path, monkeypatch) -> N
     out.mkdir(parents=True)
     (out / "graph.json").write_text('{"nodes": [truncated', encoding="utf-8")
     monkeypatch.setattr(graph_location, "git_head", lambda _root: "a" * 40)
-    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: False)
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda *_args: False)
     message = graph_check.check(tmp_path)
     assert message is not None
     assert "INVALID" in message
@@ -163,7 +163,7 @@ def test_dirty_working_tree_reports_dirty_not_fresh(tmp_path: Path, monkeypatch)
     head = "a" * 40
     _write_graph(tmp_path, built_at=head)
     monkeypatch.setattr(graph_location, "git_head", lambda _root: head)
-    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: True)
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda *_args: True)
     message = graph_check.check(tmp_path)
     assert message is not None
     assert "uncommitted changes" in message
@@ -176,7 +176,7 @@ def test_dirty_takes_precedence_over_fresh_commit_match(tmp_path: Path, monkeypa
     head = "b" * 40
     _write_graph(tmp_path, built_at=head)
     monkeypatch.setattr(graph_location, "git_head", lambda _root: head)
-    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: True)
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda *_args: True)
     assert graph_check.check(tmp_path) is not None
 
 
@@ -375,7 +375,7 @@ def test_off_stale_graph_message_equals_the_released_text(
     built, head = "d" * 40, "f" * 40
     _write_graph(tmp_path, built_at=built)
     monkeypatch.setattr(graph_location, "git_head", lambda _root: head)
-    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: False)
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda *_args: False)
     assert graph_check.check(tmp_path) == _main_manual_stale(tmp_path, built, head)
     assert spawned == []
 
@@ -386,11 +386,11 @@ def test_off_dirty_invalid_unknown_and_fresh_are_the_released_messages(
     head = "a" * 40
     graph = _write_graph(tmp_path, built_at=head)
     monkeypatch.setattr(graph_location, "git_head", lambda _root: head)
-    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: False)
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda *_args: False)
     assert graph_check.check(tmp_path) is None
-    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: True)
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda *_args: True)
     assert "Working tree has uncommitted changes" in (graph_check.check(tmp_path) or "")
-    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: None)
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda *_args: None)
     assert "Could not verify the code graph's git state" in (graph_check.check(tmp_path) or "")
     graph.write_text('{"nodes": [truncated', encoding="utf-8")
     assert f"Code graph at {graph} is INVALID" in (graph_check.check(tmp_path) or "")
@@ -401,7 +401,7 @@ def test_off_in_an_enrolled_repository_starts_nothing(
 ) -> None:
     _write_graph(tmp_path, built_at="d" * 40)
     monkeypatch.setattr(graph_location, "git_head", lambda _root: "f" * 40)
-    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: False)
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda *_args: False)
     message = graph_check.check(tmp_path)
     assert message is not None and "STALE" in message and "started in the background" not in message
     assert spawned == []
@@ -575,7 +575,7 @@ def test_a_worktree_with_its_own_hand_built_graph_is_never_refreshed(
     worktree = _fake_linked_worktree(primary, tmp_path / "wt")
     _write_graph(worktree, built_at="e" * 40)
     monkeypatch.setattr(graph_location, "git_head", lambda _root: "f" * 40)
-    monkeypatch.setattr(graph_location, "git_is_dirty", lambda _root: False)
+    monkeypatch.setattr(graph_location, "git_is_dirty", lambda *_args: False)
     message = graph_check.check(worktree)
     assert message is not None and "STALE" in message and "graph_refresh.py" in message
     assert spawned == []
