@@ -20,9 +20,10 @@ duplicated (and subtly inconsistent) across `graph_query.py` and
 
 2. **Health** -- given a graph.json path, classify it as `fresh`, `stale`,
    `dirty`, `unknown`, `invalid`, or `missing`. Corrupt/truncated JSON is
-   always `invalid`; an uncommitted working tree is always `dirty` (changes
+   always `invalid`; an uncommitted change is always `dirty` (changes
    under the harness's own output directories, `HARNESS_OUTPUT_DIRS`, do
-   not count -- they are not source the graph describes); and if
+   not count -- they are not source the graph describes -- and neither does
+   an untracked file graphify already scanned); and if
    git's clean/dirty state or HEAD commit cannot be determined at all (git
    not installed, not a repo, PATH issue, etc.) the result is `unknown` --
    never silently `fresh`. `fresh` is only ever returned when the working
@@ -39,7 +40,7 @@ graph_refresh.py, and the Wave 3 Query Contract Agent):
     find_graph_in_repo(start=None) -> Path | None   (never raises)
     load_graph_metadata(path)      -> dict | None    (None means invalid/corrupt)
     git_head(repo_root)            -> str | None
-    git_is_dirty(repo_root)        -> bool | None    (None means "could not tell")
+    git_is_dirty(repo_root, graph_path=None, nodes=None) -> bool | None  (None: could not tell)
     report_health(graph_path, repo_root=None) -> GraphHealth
     record_verified(graph_path, commit)      -- a refresh found the graph current at `commit`
     verified_commit(graph_path)    -> str | None    (None unless it is about this very file)
@@ -88,6 +89,13 @@ HARNESS_OUTPUT_DIRS = (GRAPH_RELATIVE_PATH.parent.as_posix(), ".agent-harness")
 # Beside graph.json, so it goes wherever the graph goes and is deleted with it.
 VERIFIED_NAME = "harness-verified.json"
 _VERIFIED_MAX_BYTES = 4096
+# graphify's own record of the files it scanned, beside graph.json. It is
+# written after the build, so a file that changed within this long before its
+# row may have been edited while the build ran. Background builds are stopped
+# well before this (`graph_auto.WORKER_TIMEOUT_SECONDS`).
+MANIFEST_NAME = "manifest.json"
+_MANIFEST_MAX_BYTES = 64 * 1024 * 1024
+_LONGEST_BUILD_SECONDS = 2 * 3600.0
 
 
 class GraphHealth(str, Enum):
@@ -202,7 +210,9 @@ def git_head(repo_root: Path) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def git_is_dirty(repo_root: Path) -> bool | None:
+def git_is_dirty(
+    repo_root: Path, graph_path: Path | None = None, nodes: list | None = None
+) -> bool | None:
     """True if the working tree has uncommitted changes, False if clean,
     None if git status could not be determined (e.g. not a git repo).
 
@@ -210,24 +220,114 @@ def git_is_dirty(repo_root: Path) -> bool | None:
     directories directly under `repo_root` (`HARNESS_OUTPUT_DIRS`): the graph
     describes source, and its own build products are not source. This holds
     whether those directories are untracked, excluded, or committed.
+
+    A change to a tracked file always counts. With `graph_path`, and the graph's
+    `nodes` when the caller has them, an untracked file does not count when
+    graphify scanned it and it has not changed since (`_scanned_files`);
+    otherwise every untracked file counts, as git's own settings show them.
     """
-    pathspec = [":/", *(f":(exclude){name}" for name in HARNESS_OUTPUT_DIRS)]
+    excluded = [f":(exclude){name}" for name in HARNESS_OUTPUT_DIRS]
+    listed = _git_status(repo_root, [":/", *excluded])
+    if listed is None:
+        return None
+    tracked, untracked = listed
+    if tracked:
+        return True
+    if not untracked:
+        return False
+    scanned = _scanned_files(Path(graph_path).resolve(), nodes or []) if graph_path is not None else None
+    if scanned is None:
+        return True
+    folders = [name for name in untracked if name.endswith("/")]
+    if folders:
+        # git lists a new folder once; its files decide.
+        inside = _git_status(repo_root, [*(f":/{name}" for name in folders), *excluded], every_file=True)
+        if inside is None or inside[0]:
+            return True
+        untracked = [name for name in untracked if not name.endswith("/")] + inside[1]
+        if any(name.endswith("/") for name in untracked):
+            return True  # an untracked nested repository
+    top = find_repo_root(Path(repo_root)) or Path(repo_root).resolve()
+    return not all(_unchanged_since_scan(top / name, scanned) for name in untracked)
+
+
+def _git_status(repo_root: Path, pathspec: list[str], every_file: bool = False) -> tuple[bool, list[str]] | None:
+    """(any tracked change, untracked names relative to the top level), or None if git failed."""
+    cmd = ["git", "status", "--porcelain=v1", "-z"]
+    if every_file:
+        cmd.append("--untracked-files=all")
     try:
         result = subprocess.run(
-            ["git", "status", "--porcelain", "--", *pathspec],
+            [*cmd, "--", *pathspec],
             # stdin=DEVNULL: never let git inherit the caller's stdin. Under
             # the stdio MCP server that stdin is the JSON-RPC pipe, and a git
             # child holding it hangs at startup until the timeout below --
             # 10 s per call, 20 s per memory_context.
             cwd=repo_root, stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            capture_output=True, text=True, encoding="utf-8", errors="surrogateescape",
             timeout=10, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
     if result.returncode != 0:
         return None
-    return bool(result.stdout.strip())
+    untracked: list[str] = []
+    for entry in result.stdout.split("\0"):
+        if len(entry) < 4:
+            continue  # the empty tail
+        if entry[:2] != "??":
+            return True, []  # a tracked change; the second name of a rename is never reached
+        untracked.append(entry[3:])
+    return False, untracked
+
+
+def _scanned_files(graph_path: Path, nodes: list) -> dict[Path, float] | None:
+    """Files this graph certainly holds, with the modification time scanned. None if unknown.
+
+    graphify scans the files on disk, not git's index, and its manifest keeps
+    one row per file: the modification time, and when the row was written
+    (`seen`). Rows are written after the build, so an edit made while it ran
+    is recorded as scanned. Only a file that was already older than a background
+    build may run is certain; its row stays as it is until the file changes.
+
+    A code-only update also records a changed document, but keeps the nodes a
+    language model wrote from its old text and blanks `semantic_hash`. A file
+    with such nodes is certain only when that hash is current.
+    """
+    try:
+        with graph_path.with_name(MANIFEST_NAME).open("rb") as fh:
+            rows = json.loads(fh.read(_MANIFEST_MAX_BYTES + 1))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(rows, dict):
+        return None
+    root = graph_path.parent.parent
+    model_written = {
+        root / node["source_file"]
+        for node in nodes
+        if isinstance(node, dict) and node.get("_origin") != "ast"
+        and node.get("source_file") and isinstance(node["source_file"], str)
+    }
+    scanned: dict[Path, float] = {}
+    for name, row in rows.items():
+        if not isinstance(row, dict) or not row.get("ast_hash"):
+            continue  # graphify blanks the hash of a file it failed to parse
+        mtime, seen = row.get("mtime"), row.get("seen")
+        if not isinstance(mtime, float) or not isinstance(seen, float):
+            continue
+        path = root / name
+        if path in model_written and row.get("semantic_hash") != row["ast_hash"]:
+            continue
+        if seen - mtime > _LONGEST_BUILD_SECONDS:
+            scanned[path] = mtime
+    return scanned or None
+
+
+def _unchanged_since_scan(path: Path, scanned: dict[Path, float]) -> bool:
+    try:
+        return path in scanned and path.stat().st_mtime == scanned[path]
+    except OSError:
+        return False
 
 
 def _file_signature(graph_path: Path) -> dict[str, int]:
@@ -276,8 +376,9 @@ def report_health(graph_path: Path, repo_root: Path | None = None) -> GraphHealt
     if metadata is None:
         return GraphHealth.INVALID
 
+    graph_path = Path(graph_path).resolve()
     root = repo_root or graph_path.parent.parent
-    dirty = git_is_dirty(root)
+    dirty = git_is_dirty(root, graph_path, metadata["nodes"] if isinstance(metadata["nodes"], list) else None)
     if dirty:
         return GraphHealth.DIRTY
 
