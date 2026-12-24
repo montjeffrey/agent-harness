@@ -569,6 +569,32 @@ are mostly stopped for memory pressure. `gate_status` shows the memory tier,
 the pressure level, free MB, and, for each server, its effective idle time and
 tree MB.
 
+### What each agent session holds
+
+`agent-harness-footprint` lists every running agent session (`claude`, `codex`,
+`agy`) with the memory it holds, split by role: the client itself, the harness
+server, the gate (with the servers it started), other MCP servers, and other
+child processes. An MCP server is recognised by the name of its package or
+script; one without `mcp` in that name counts as other. The command works
+without the gate. Sample output, made-up numbers:
+
+```
+client       pid   client  harness     gate  servers    other    total  (private MB)
+claude      4120      390       80       45      160       25      700
+codex       5288       75        0        0        0        2       77
+free commit 3.2 GB, headroom 14.6 GB
+```
+
+Headroom is the memory that can still be allocated. On Windows it is free commit
+plus what each page file may still grow, limited by free disk space. It is
+`unknown` if Windows does not report the page file maximum. On Linux it is
+`MemAvailable` plus `SwapFree`. On macOS it is unknown, the sizes are resident
+memory, not private memory, and a run is slower, because each reading starts
+`ps`.
+
+Command lines are read to decide the roles. They are never printed or stored,
+because they can hold tokens. `--json` prints the same data.
+
 ## The blueprint gate
 
 This is an **advisory convention**, not a technical control -- nothing in

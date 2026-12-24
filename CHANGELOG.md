@@ -19,6 +19,10 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 
 ### Added
 
+- `agent-harness-footprint` (`harness/footprint.py`): the memory each agent
+  session holds, by role (client, harness server, gate, other servers, other
+  children), then free commit and headroom. `--json` gives the same data.
+  Command lines are read to decide roles and are never printed or stored.
 - `harness.procinfo` can also read the name of every process, the private
   memory and the arguments of one process, and headroom: the memory that can
   still be allocated, counting swap or page file growth.
