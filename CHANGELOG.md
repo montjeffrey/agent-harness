@@ -191,6 +191,10 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
   tools and the memory packet's graph notes (`harness/graph_sql.py`). Names match by schema;
   where the creating file is not clear, the uses are one row ranked last.
   Graphs without SQL give the same answers as before.
+- The MCP server's native imports and child processes could hang a tool call
+  on Windows, because they touched the standard-input pipe the SDK was reading.
+  The protocol now runs on private handles, and a stray `print()` in a tool
+  goes to standard error (with `mcp` 1.2.0 it still reaches the client).
 - The Claude Code telemetry collector counted each API response once per
   transcript line (a response is often written as several lines with one
   `message.id`). It also skipped subagent transcripts and failed to open
@@ -228,6 +232,10 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 
 ### Changed
 
+- The MCP server no longer imports chromadb, onnxruntime and numpy at
+  start-up. They load on the first call that finds a semantic index and then
+  stay loaded, but the embedding model, the largest part, is freed after each
+  call. A server that never makes such a call holds none of them.
 - The `graph` extra now asks for `graphifyy[sql]`, so the code graph covers
   `.sql` files. Without graphify's SQL parser those files were left out, with
   one line in the build output as the only sign. `agent-harness-doctor` warns

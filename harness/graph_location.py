@@ -188,11 +188,9 @@ def git_head(repo_root: Path) -> str | None:
     try:
         result = subprocess.run(
             ["git", "rev-parse", "HEAD"],
-            # stdin=DEVNULL is load-bearing, not hygiene. Inside the stdio MCP
-            # server the process stdin is the live JSON-RPC pipe; a git child
-            # that inherits it blocks before git even starts (GIT_TRACE emits
-            # nothing) until this timeout fires, turning a 0.03 s call into a
-            # 10 s one. See git_is_dirty for the same reason.
+            # stdin=DEVNULL is a second guard: the MCP server keeps its JSON-RPC
+            # pipe on a private handle (mcp_server._claim_protocol_pipes). A git
+            # child that inherited that pipe would hang until this timeout.
             cwd=repo_root, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=10, check=False,
@@ -215,10 +213,7 @@ def git_is_dirty(repo_root: Path) -> bool | None:
     try:
         result = subprocess.run(
             ["git", "status", "--porcelain", "--", *pathspec],
-            # stdin=DEVNULL: never let git inherit the caller's stdin. Under
-            # the stdio MCP server that stdin is the JSON-RPC pipe, and a git
-            # child holding it hangs at startup until the timeout below --
-            # 10 s per call, 20 s per memory_context.
+            # stdin=DEVNULL: see git_head.
             cwd=repo_root, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=10, check=False,

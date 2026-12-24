@@ -88,11 +88,11 @@ class Task:
 def _git(directory: Path, *args: str) -> str:
     """Run a fixed-shape Git command and return stdout, never through a shell.
 
-    ``stdin=DEVNULL`` is required, not cosmetic. These commands also run inside
-    the long-lived stdio MCP server (the ``work_*`` tools), whose own stdin is
-    the live JSON-RPC pipe. A git child that inherits that pipe blocks before
-    git starts -- GIT_TRACE never emits a line -- until the timeout below
-    fires, so every call costs its full timeout instead of milliseconds.
+    ``stdin=DEVNULL`` is a second guard. These commands also run inside the
+    long-lived stdio MCP server (the ``work_*`` tools), which keeps its JSON-RPC
+    pipe on a private handle (``mcp_server._claim_protocol_pipes``). A git child
+    that inherited that pipe would block before git starts -- GIT_TRACE never
+    emits a line -- until the timeout below fires.
 
     ``encoding="utf-8"`` is required too. ``text=True`` alone decodes with the
     locale encoding (cp1252 on Windows). A diff holding a UTF-8 byte cp1252

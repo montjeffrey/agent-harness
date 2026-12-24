@@ -28,6 +28,10 @@ CI then installs the built wheel into a clean virtual environment and runs
 outside the checkout. If you change packaging, the installer or the console
 scripts, run the same smoke test (the steps are in `.github/workflows/ci.yml`).
 
+A second job, on Windows with Python 3.14, installs `.[dev,mcp,semantic]` and
+runs `tests/test_mcp_stdio.py` and `tests/test_mcp_gate.py`, which drive a real
+MCP server. The `test` job skips both files.
+
 ## Pull requests
 
 - Branch from `main` and open a pull request against `main`.

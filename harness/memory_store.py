@@ -992,9 +992,9 @@ _GRAPH_EXCLUDE_COMMENT = (
 def _git_stdout(directory: Path, *args: str) -> str | None:
     """Run one fixed-shape git command; stdout on success, None otherwise.
 
-    ``stdin=DEVNULL`` matters: `init_project` also runs under the stdio MCP
-    server and the SessionStart hook, whose stdin is a live pipe. A git child
-    that inherits it blocks until the timeout instead of returning at once.
+    ``stdin=DEVNULL`` matters: `init_project` also runs in the SessionStart
+    hook, whose stdin is a live pipe. A git child that inherits it blocks until
+    the timeout instead of returning at once.
     A missing git binary, a timeout, or a non-zero exit all read as "no
     answer" -- memory setup must never depend on git being present.
     """

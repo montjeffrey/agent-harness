@@ -654,67 +654,8 @@ def test_graph_health_for_a_missing_graph_is_not_cached(
     assert missing.resolve() not in mcp_server._HEALTH_CACHE
 
 
-def test_warm_optional_native_imports_reports_success_without_raising():
-    """The warm-up reports readiness and never raises.
-
-    Guards the 2026-09-11 finding: importing chromadb lazily inside a tool
-    call on an anyio worker thread never completes, while the same import on
-    the main thread at startup costs under a second. This asserts the
-    contract of the warm-up itself, not the timing, which only reproduces
-    through a live stdio transport (see tests/test_mcp_stdio.py).
-    """
-    from harness import mcp_server
-
-    reason = mcp_server._warm_optional_native_imports()
-    assert reason is None or isinstance(reason, str)
-
-
-def test_warm_optional_native_imports_absorbs_a_broken_optional_dependency(monkeypatch):
-    """A broken optional extra must not stop the server from starting."""
-    from harness import mcp_server, memory_index
-
-    def explode():
-        raise RuntimeError("simulated broken chromadb install")
-
-    monkeypatch.setattr(memory_index, "chromadb_status", explode)
-    reason = mcp_server._warm_optional_native_imports()
-    assert reason is not None
-    assert "simulated broken chromadb install" in reason
-
-
-def test_warm_optional_native_imports_passes_through_unavailable_reason(monkeypatch):
-    """An absent extra is reported as its reason, not as a crash."""
-    from harness import mcp_server, memory_index
-
-    monkeypatch.setattr(
-        memory_index, "chromadb_status", lambda: (False, "ModuleNotFoundError: chromadb")
-    )
-    assert mcp_server._warm_optional_native_imports() == "ModuleNotFoundError: chromadb"
-
-
-def test_main_warms_imports_before_serving(monkeypatch):
-    """The warm-up runs before the event loop starts, which is the whole point."""
-    from harness import mcp_server
-
-    order = []
-    monkeypatch.setattr(
-        mcp_server, "_warm_optional_native_imports", lambda: order.append("warm")
-    )
-
-    class FakeServer:
-        def run(self, transport):
-            order.append("run")
-
-    monkeypatch.setattr(mcp_server, "_build_server", lambda: FakeServer())
-    # main() refuses to start without the optional SDK; the server is faked,
-    # so a stand-in module keeps this test about ordering, not about extras.
-    monkeypatch.setitem(sys.modules, "mcp", types.ModuleType("mcp"))
-    assert mcp_server.main([]) == 0
-    assert order == ["warm", "run"]
-
-
-def test_main_pins_openblas_before_the_warm_up_imports_numpy(monkeypatch):
-    """OpenBLAS sizes its pool once, at load: the cap must precede the import.
+def test_main_pins_openblas_before_serving(monkeypatch):
+    """OpenBLAS sizes its pool once, at load: the cap must precede any call.
 
     Unpinned, numpy's OpenBLAS committed ~614 MB on a 20-thread CPU in every
     per-session server, for a pool the server never uses.
@@ -723,21 +664,38 @@ def test_main_pins_openblas_before_the_warm_up_imports_numpy(monkeypatch):
 
     monkeypatch.delenv("OPENBLAS_NUM_THREADS", raising=False)
     seen = []
-    monkeypatch.setattr(
-        mcp_server,
-        "_warm_optional_native_imports",
-        lambda: seen.append(os.environ.get("OPENBLAS_NUM_THREADS")),
-    )
 
     class FakeServer:
         def run(self, transport):
-            pass
+            seen.append(os.environ.get("OPENBLAS_NUM_THREADS"))
 
     monkeypatch.setattr(mcp_server, "_build_server", lambda: FakeServer())
+    # The real one would redirect pytest's own standard streams.
+    monkeypatch.setattr(
+        mcp_server, "_claim_protocol_pipes", lambda: (sys.stdin, sys.stdout)
+    )
     # CI installs no optional extras; without a stand-in, main() exits 1 early.
     monkeypatch.setitem(sys.modules, "mcp", types.ModuleType("mcp"))
     assert mcp_server.main([]) == 0
     assert seen == ["1"]
+
+
+@pytest.mark.parametrize("dispatcher", ["dispatch_memory", "dispatch_work"])
+def test_both_dispatchers_release_the_model_even_on_error(
+    monkeypatch, dispatcher
+):
+    from harness import embedding, mcp_server
+
+    released = []
+    monkeypatch.setattr(embedding, "release", lambda: released.append(True))
+
+    def fail(arguments):
+        raise RuntimeError("the call failed")
+
+    monkeypatch.setattr(mcp_server, "_resolve_project", fail)
+    with pytest.raises(RuntimeError):
+        getattr(mcp_server, dispatcher)("work_status", {})
+    assert released == [True]
 
 
 def test_cap_native_thread_pools_respects_an_operator_setting(monkeypatch):
