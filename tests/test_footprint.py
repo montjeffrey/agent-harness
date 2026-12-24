@@ -129,6 +129,99 @@ def test_desktop_app_with_macos_helper_names(
     assert [s["pid"] for s in sessions] == [301, 200]
 
 
+def _totals(capsys: pytest.CaptureFixture[str]) -> dict[int, dict[str, float]]:
+    sessions = json.loads(run(capsys, "--json")[1])["sessions"]
+    return {s["pid"]: {role: size / MB for role, size in s["bytes"].items()} for s in sessions}
+
+
+@pytest.mark.parametrize("pid, parent, created", [
+    (320, 310, 40),
+    # Started in the same second as the outer one: macOS gives no finer time.
+    (320, 301, 30),
+    (319, 301, 30),
+])
+def test_a_session_inside_another_has_its_own_row(
+    table: dict, capsys: pytest.CaptureFixture[str], pid: int, parent: int, created: int
+) -> None:
+    before = _totals(capsys)
+    table[pid] = ("codex", parent, created, 75, ["codex", "exec", "review the diff"])
+    table[321] = ("python", pid, created, 80, SERVER)
+    after = _totals(capsys)
+    inner = after.pop(pid)
+    assert (inner["client"], inner["harness_server"], inner["total"]) == (75, 80, 155)
+    assert after == before  # nothing is counted twice
+
+
+@pytest.mark.parametrize("middle, inner", [(320, 330), (330, 320)])
+def test_nested_sessions_keep_their_rows_when_processes_exit_during_the_scan(
+    table: dict, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    middle: int, inner: int,
+) -> None:
+    table[middle] = ("codex", 310, 40, 75, ["codex", "exec", "ask claude"])
+    table[341] = ("python", middle, 41, 80, SERVER)
+    table[342] = ("bash", middle, 41, 5, ["bash"])
+    table[inner] = ("claude", 342, 42, 90, ["claude", "-p", "review"])
+    table[343] = ("python", inner, 43, 60, SERVER)
+    walk = procinfo.process_tree
+    # The inner trees were read first. By now most of the outer session has exited.
+    monkeypatch.setattr(procinfo, "process_tree", lambda pid, mapping: [
+        found for found in walk(pid, mapping) if pid != 301 or found.pid in (301, middle)
+    ])
+    after = _totals(capsys)
+    assert [after[pid]["total"] for pid in (301, middle, inner)] == [400, 160, 150]
+
+
+def test_an_agent_that_exits_before_its_tree_is_read_is_left_out(
+    table: dict, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    read = procinfo.process_identity
+    monkeypatch.setattr(procinfo, "process_identity", lambda pid: None if pid == 200 else read(pid))
+    assert list(_totals(capsys)) == [301]
+
+
+def test_an_agent_without_servers_of_its_own_stays_in_the_outer_session(
+    table: dict, capsys: pytest.CaptureFixture[str]
+) -> None:
+    before = _totals(capsys)[301]
+    table[320] = ("codex", 310, 40, 75, ["codex", "exec", "ask claude"])
+    table[321] = ("claude", 320, 41, 90, ["claude", "-p", "review"])
+    table[322] = ("python", 321, 42, 60, SERVER)
+    after = _totals(capsys)
+    assert 320 not in after
+    assert after[301]["other"] - before["other"] == 75
+    assert after[321]["total"] == 150
+
+
+def test_a_service_is_listed_only_while_it_runs_servers(
+    table: dict, capsys: pytest.CaptureFixture[str]
+) -> None:
+    table[500] = ("codex", 1, 50, 80, ["codex", "-c", "x=1", "app-server"])
+    assert 500 not in _totals(capsys)
+    table[501] = ("python", 500, 51, 60, SERVER)
+    assert _totals(capsys)[500]["total"] == 140
+
+
+def test_a_session_started_by_an_idle_service_is_listed(
+    table: dict, capsys: pytest.CaptureFixture[str]
+) -> None:
+    table[500] = ("codex", 1, 50, 80, ["codex", "app-server"])
+    table[501] = ("claude", 500, 51, 300, ["claude"])
+    after = _totals(capsys)
+    assert 500 not in after
+    assert after[501]["total"] == 300
+
+
+def test_a_harness_server_behind_a_package_runner_keeps_its_role(
+    table: dict, capsys: pytest.CaptureFixture[str]
+) -> None:
+    before = _totals(capsys)[301]
+    table[320] = ("uvx", 301, 31, 30, ["uvx", "--from", "agent-harness-kit[mcp]", "agent-harness-mcp"])
+    table[321] = ("agent-harness-mcp", 320, 32, 70, ["agent-harness-mcp.exe"])
+    after = _totals(capsys)[301]
+    assert after["other_servers"] - before["other_servers"] == 30
+    assert after["harness_server"] - before["harness_server"] == 70
+
+
 def test_text_agrees_with_json_and_prints_no_arguments(
     table: dict, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -183,9 +276,21 @@ def test_no_process_table_exits_1(
         (["python", "-m", "mcp_server_git"], "other_servers"),
         (["uvx", "mcp-server-git"], "other_servers"),
         (["uv", "tool", "run", "--from", "mcp-server-git", "x"], "other_servers"),
+        (["uv", "tool", "uvx", "mcp-server-git"], "other_servers"),
+        (["uv", "run", "-m", "harness.mcp_server"], "harness_server"),
+        (["uv", "run", "--extra", "mcp", "pytest"], None),
+        (["uvx", "-p", "3.12", "--index-url", "https://pypi.example", "mcp-server-git"], "other_servers"),
+        (["uvx", "-c", "limits.txt", "--cache-dir", "tmp", "mcp-server-git"], "other_servers"),
+        (["npx", "-p", "@playwright/mcp", "cli"], "other_servers"),
+        (["npx", "-c", "playwright-mcp"], None),
+        (["npx", "--registry", "https://mcp.example", "eslint"], None),
         (["npx", "-y", "@modelcontextprotocol/server-filesystem", "."], "other_servers"),
         (["node", "/n/node_modules/@playwright/mcp/cli.js"], "other_servers"),
+        (["node", "C:\\n\\node_modules\\.bin\\\\..\\@playwright\\mcp\\cli.js"], "other_servers"),
+        (["node", "/n/node_modules/.bin/playwright-mcp"], "other_servers"),
         (["npm", "exec", "@playwright/mcp@latest"], "other_servers"),
+        (["npm exec @playwright/mcp@latest --headless", "", ""], "other_servers"),
+        (["node", "--env-file", ".env", "mcp-server.js"], "other_servers"),
         (["node", "C:\\n\\node_modules\\npm\\bin\\npx-cli.js", "-y", "@playwright/mcp"], "other_servers"),
         (["npm", "install", "@playwright/mcp"], None),
         (["node", "/home/u/mcp/build.js"], None),

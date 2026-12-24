@@ -10,14 +10,15 @@ from __future__ import annotations
 import argparse
 import functools
 import json
+import ntpath
 import re
 import sys
+from collections.abc import Callable
 from typing import Any
 
 from harness import memory_claims, procinfo
 
 _ROLES = ("client", "harness_server", "gate", "other_servers", "other")
-_SERVER_ROLES = ("harness_server", "gate", "other_servers")
 # role -> (module `python -m` runs, console script name)
 _OWN_SERVERS = {
     "harness_server": ("harness.mcp_server", "agent-harness-mcp"),
@@ -26,8 +27,21 @@ _OWN_SERVERS = {
 _PYTHON = re.compile(r"(python(\d+(\.\d+)*)?w?|py)$")
 _SCRIPT_RUNTIMES = ("node", "bun", "deno")
 _PACKAGE_RUNNERS = ("npx", "npm", "bunx", "uvx", "uv", "pipx")
+# Their options whose value is a separate argument, as far as MCP servers use them.
+_RUNTIME_OPTIONS = (
+    "-r", "--require", "--import", "--loader", "--experimental-loader", "--env-file",
+)
+_RUNNER_OPTIONS = (
+    "-p", "--python", "-w", "--with", "--with-requirements", "--with-editable", "--extra",
+    "--group", "--env-file", "--directory", "--project", "--workspace", "--prefix",
+    "-c", "--call", "--constraints", "--prerelease", "--cache", "--cache-dir", "--registry",
+    "--loglevel", "-i", "--index-url", "--index", "--default-index", "--extra-index-url",
+    "--find-links",
+)
 # Shells are never servers, whatever their command string mentions.
 _SHELLS = ("cmd", "powershell", "pwsh", "sh", "bash", "zsh", "dash", "fish")
+# `codex` subcommands that wait for work from another program.
+_SERVICES = ("app-server", "exec-server", "mcp-server")
 _MCP_WORD = re.compile(r"(?<![a-z0-9])mcp(?![a-z0-9])|modelcontextprotocol")
 
 
@@ -37,7 +51,8 @@ def _basename(path: str) -> str:
 
 def _program_name(path: str) -> str:
     """What names a script: its installed package if it has one, else its file name."""
-    parts = re.split(r"[\\/]", path.lower())
+    # npm's launchers on Windows run node_modules\.bin\..\<package>\<script>.
+    parts = ntpath.normpath(path.lower()).split("\\")
     if "node_modules" in parts:
         after = parts[len(parts) - parts[::-1].index("node_modules") :]
         if after and after[0] != ".bin":
@@ -76,7 +91,7 @@ def _runtime_script(args: list[str]) -> tuple[str, list[str]] | None:
     for arg in rest:
         if arg in ("-e", "--eval", "-p", "--print"):
             return None
-        if arg in ("-r", "--require", "--import", "--loader", "--experimental-loader"):
+        if arg in _RUNTIME_OPTIONS:
             next(rest, None)
         elif not arg.startswith("-") and arg not in ("run", "x"):
             return arg, list(rest)
@@ -86,16 +101,16 @@ def _runtime_script(args: list[str]) -> tuple[str, list[str]] | None:
 def _runner_package(runner: str, args: list[str]) -> str | None:
     """The package (or command) a package runner was asked to run."""
     # npm and uv do other things too: only skip the words that mean "run a package".
-    skip = {"npm": ("exec", "x"), "uv": ("tool", "run"), "pipx": ("run",)}.get(runner, ())
+    # `uvx` runs again as `uv tool uvx`.
+    skip = {"npm": ("exec", "x"), "uv": ("tool", "run", "uvx"), "pipx": ("run",)}.get(runner, ())
     rest = iter(args)
     for arg in rest:
-        if arg in ("-p", "--package", "--from"):
+        # For uv, -p is --python.
+        if arg in ("--package", "--from") or (arg == "-p" and runner not in ("uv", "uvx")):
             return next(rest, None)
         if arg.startswith(("--package=", "--from=")):
             return arg.partition("=")[2]
-        if arg in ("-c", "--call"):
-            return None
-        if arg in ("--with", "--python", "--directory", "--project"):
+        if arg in _RUNNER_OPTIONS:
             next(rest, None)
         elif not arg.startswith("-") and arg not in skip:
             return arg
@@ -111,19 +126,17 @@ def _role(argv: list[str] | None) -> str | None:
     """The server role these arguments give a process, or None."""
     if not argv:
         return None
+    if argv[0].startswith("npm exec "):  # npx outside Windows: npm rewrites its arguments
+        argv = argv[0].split()
     program, args = _basename(argv[0]), argv[1:]
     if program in _SHELLS:
         return None
-    module = None
     name = program  # what identifies the program that is being run
     if _PYTHON.match(program):
         target = _python_target(args)
         if target is None:
             return None
-        if target[0] == "module":
-            module = name = target[1]
-        else:
-            name = _program_name(target[1])
+        name = target[1] if target[0] == "module" else _program_name(target[1])
     elif program in _SCRIPT_RUNTIMES:
         found = _runtime_script(args)
         if found is None:
@@ -140,22 +153,19 @@ def _role(argv: list[str] | None) -> str | None:
             name = _target_name(_runner_package(runner, found[1]) or "")
     elif program in _PACKAGE_RUNNERS:
         name = _target_name(_runner_package(program, args) or "")
-    for role, (own_module, script) in _OWN_SERVERS.items():
+    for role, own_names in _OWN_SERVERS.items():
         # A pip console script on Linux runs as `python .../agent-harness-mcp`.
-        if module == own_module or name.removesuffix(".exe") == script:
+        if name.removesuffix(".exe") in own_names:
             return role
     return "other_servers" if _MCP_WORD.search(name.lower()) else None
 
 
-def _sessions() -> list[dict[str, Any]] | None:
-    """One row per agent session; None when the process table cannot be read."""
-    names = procinfo.process_names()
-    children = procinfo.children_map()
-    if not names or not children:
-        return None
-    parents = {child: pid for pid, kids in children.items() for child in kids}
-    argv = functools.lru_cache(maxsize=None)(procinfo.command_line)
-
+def _session_trees(
+    names: dict[int, str],
+    children: dict[int, list[int]],
+    argv: Callable[[int], list[str] | None],
+) -> dict[int, list[int]]:
+    """Client PID -> the processes of that session, parents first."""
     candidates = {pid for pid, name in names.items() if name in memory_claims.KNOWN_AGENTS}
     # The Claude desktop app is also claude.exe. It is an Electron app: its
     # helpers carry --type=, and their parent is the app's main process. On
@@ -173,16 +183,38 @@ def _sessions() -> list[dict[str, Any]] | None:
                 if older and younger and older.create_time <= younger.create_time:
                     mains.add(parent)  # not merely a reused parent PID
     # Only the helpers themselves are dropped: one can be a real session's parent.
-    trees = {
-        pid: [identity.pid for identity in procinfo.process_tree(pid, children)]
-        for pid in candidates - helpers - mains
+    found = [procinfo.process_tree(pid, children) for pid in candidates - helpers - mains]
+    # Outer agents come first, so an inner one takes over the processes it started.
+    # They are older. macOS only tells the second, so on a tie the larger tree is outer.
+    found = sorted(filter(None, found), key=lambda tree: (tree[0].create_time, -len(tree)))
+    trees = {tree[0].pid: [identity.pid for identity in tree] for tree in found}
+    agent_of = {pid: root for root, tree in trees.items() for pid in tree}
+    session_of: dict[int, int] = {}
+    for root, tree in trees.items():
+        # An agent below a session may be a mere helper, and a service may be
+        # idle. Each is a session once it has started MCP servers of its own.
+        if root in session_of or any(arg in _SERVICES for arg in argv(root) or []):
+            if not any(agent_of[pid] == root and _role(argv(pid)) for pid in tree):
+                continue
+        session_of.update(dict.fromkeys(tree, root))
+    return {
+        root: [pid for pid in tree if session_of[pid] == root]
+        for root, tree in trees.items()
+        if session_of.get(root) == root
     }
-    nested = {pid for root, tree in trees.items() for pid in tree if pid != root}
 
-    rows, counted = [], set()
-    for root, tree in sorted(trees.items()):
-        if root in nested or not tree:
-            continue
+
+def _sessions() -> list[dict[str, Any]] | None:
+    """One row per agent session; None when the process table cannot be read."""
+    names = procinfo.process_names()
+    children = procinfo.children_map()
+    if not names or not children:
+        return None
+    parents = {child: pid for pid, kids in children.items() for child in kids}
+    argv = functools.lru_cache(maxsize=None)(procinfo.command_line)
+
+    rows = []
+    for root, tree in _session_trees(names, children, argv).items():
         size = procinfo.private_bytes(root)
         if size is None:
             continue
@@ -190,13 +222,12 @@ def _sessions() -> list[dict[str, Any]] | None:
         sizes["client"] = size
         roles = {root: "client"}
         processes, unreadable = 1, 0
-        counted.add(root)
         for pid in tree[1:]:  # breadth first, so a parent comes before its child
-            if pid in counted:
-                continue
-            counted.add(pid)
-            inherited = roles.get(parents.get(pid, 0))
-            role = inherited if inherited in _SERVER_ROLES else _role(argv(pid)) or "other"
+            # What a server starts belongs to it. Only the harness's own servers
+            # are told apart from the package runner that started them.
+            role = roles.get(parents.get(pid, 0))
+            if role not in _OWN_SERVERS:
+                role = _role(argv(pid)) or ("other_servers" if role == "other_servers" else "other")
             roles[pid] = role
             size = procinfo.private_bytes(pid)
             if size is None and procinfo.process_identity(pid) is None:
