@@ -109,6 +109,17 @@ def test_a_process_that_exits_during_the_scan_is_not_unreadable(
     assert session["bytes"]["harness_server"] == 60 * MB  # its child still counts
 
 
+def test_one_snapshot_of_the_process_table_serves_every_session(
+    table: dict, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A snapshot is the slow part of a run, so it must not grow with the sessions.
+    taken = []
+    snapshot = procinfo.children_map
+    monkeypatch.setattr(procinfo, "children_map", lambda: taken.append(1) or snapshot())
+    assert len(json.loads(run(capsys, "--json")[1])["sessions"]) == 2
+    assert len(taken) == 1
+
+
 def test_desktop_app_with_macos_helper_names(
     table: dict, capsys: pytest.CaptureFixture[str]
 ) -> None:

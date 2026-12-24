@@ -173,7 +173,10 @@ def _sessions() -> list[dict[str, Any]] | None:
                 if older and younger and older.create_time <= younger.create_time:
                     mains.add(parent)  # not merely a reused parent PID
     # Only the helpers themselves are dropped: one can be a real session's parent.
-    trees = {p: [i.pid for i in procinfo.process_tree(p)] for p in candidates - helpers - mains}
+    trees = {
+        pid: [identity.pid for identity in procinfo.process_tree(pid, children)]
+        for pid in candidates - helpers - mains
+    }
     nested = {pid for root, tree in trees.items() for pid in tree if pid != root}
 
     rows, counted = [], set()

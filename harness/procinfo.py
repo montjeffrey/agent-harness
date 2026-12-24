@@ -869,15 +869,22 @@ def _is_child_of(parent: ProcessIdentity, child: ProcessIdentity) -> bool:
     return child.create_time >= parent.create_time
 
 
-def identity_tree(root: ProcessIdentity) -> list[ProcessIdentity]:
+def identity_tree(
+    root: ProcessIdentity, mapping: dict[int, list[int]] | None = None
+) -> list[ProcessIdentity]:
     """`root` then every verified descendant, breadth first; [] once `root` is gone.
 
     The root is re-checked after the process-table snapshot: had its PID been
     reused before the snapshot, the newcomer's children would be listed
     under it. Nodes that cannot be read are neither included nor descended
     through.
+
+    `mapping` is an earlier `children_map()`, for a report that walks many
+    trees. The older it is, the likelier that a PID in it was reused, so never
+    pass one to decide what to kill.
     """
-    mapping = children_map()
+    if mapping is None:
+        mapping = children_map()
     if not is_same_process(root):
         return []
     seen = {root.pid}
@@ -903,10 +910,12 @@ def descendants(root_pid: int) -> list[int]:
     return [identity.pid for identity in process_tree(root_pid)[1:]]
 
 
-def process_tree(root_pid: int) -> list[ProcessIdentity]:
-    """The root's identity first, then each verified descendant's."""
+def process_tree(
+    root_pid: int, mapping: dict[int, list[int]] | None = None
+) -> list[ProcessIdentity]:
+    """The root's identity first, then each verified descendant's; see `identity_tree`."""
     root = process_identity(root_pid)
-    return [] if root is None else identity_tree(root)
+    return [] if root is None else identity_tree(root, mapping)
 
 
 def working_set_bytes(pid: int) -> int | None:
