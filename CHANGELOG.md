@@ -187,6 +187,10 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 
 ### Fixed
 
+- Semantic search failed after a new install, with "no attribute
+  'enable_truncation'": tokenizers 1.0.0 (2026-12-15) removed a method that
+  chromadb calls. The `semantic` extra now asks for `tokenizers<1`. Installing
+  the extra again repairs an affected install.
 - Graph lookups of SQL tables. A SQL file that uses a table it does not create
   gives graphify a second node for it with no source file, so
   `graph_callers orders` was ambiguous and `graph_find` listed rows without a

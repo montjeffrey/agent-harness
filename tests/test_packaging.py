@@ -83,6 +83,12 @@ def test_pyproject_declares_semantic_extra_with_chromadb_floor() -> None:
     assert any(dep.startswith("chromadb>=0.5") for dep in extras["semantic"])
 
 
+def test_pyproject_keeps_tokenizers_below_1_for_chromadb() -> None:
+    """chromadb calls a method that tokenizers 1.0 removed, and allows any version."""
+    data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "tokenizers<1" in data["project"]["optional-dependencies"]["semantic"]
+
+
 @pytest.fixture(scope="module")
 def built_artifacts(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     if not _build_tooling_available():
