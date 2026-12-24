@@ -19,6 +19,9 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 
 ### Added
 
+- `harness.procinfo` can also read the name of every process, the private
+  memory and the arguments of one process, and headroom: the memory that can
+  still be allocated, counting swap or page file growth.
 - Acceptance policy for agent-recorded memory (`harness/memory_policy.py`).
   `{"memory_acceptance": "auto"}` in `~/.agent-harness/config.json` lets
   curation accept notes an agent recorded with `remember` in a trusted store

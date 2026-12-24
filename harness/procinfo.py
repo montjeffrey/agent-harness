@@ -1,4 +1,4 @@
-"""Stdlib process and memory probes for the MCP gate's accounting and cleanup.
+"""Stdlib process and memory probes.
 
 The gate needs four facts about the machine and its own downstream servers:
 how much RAM is free (to scale idle timeouts under pressure), how much a
@@ -6,23 +6,32 @@ server's process tree holds (to account for it), which processes descend from
 a server it launched (to prove a stop cleaned up), and how to kill a survivor
 without ever killing a stranger that happens to reuse its PID.
 
-Everything here is stdlib only -- `ctypes` against kernel32 on Windows,
-`/proc` on Linux, `ps`/`sysctl`/`vm_stat` on macOS -- and every public
-function is a probe: it returns None, [], or False when the platform is
-unsupported, the process is gone, or a call fails, and never raises into the
-gate. An unexpected failure is reported as one line on stderr; a process that
-simply does not exist is an ordinary answer, not an error.
+The other probes say what a process holds (its private memory and its
+arguments) and how much memory the machine can still give out.
+
+Everything here is stdlib only -- `ctypes` against kernel32, ntdll and shell32
+on Windows, `/proc` on Linux, `ps`/`sysctl`/`vm_stat` on macOS -- and every
+public function is a probe: it returns None, False, or an empty list or dict
+when the platform is unsupported, the process is gone, or a call fails, and
+never raises into the gate. An unexpected failure is reported as one line on
+stderr; a process that simply does not exist is an ordinary answer, not an
+error.
 
 A process is identified by `(pid, create_time)`, never by PID or name alone.
 `terminate` acts only when the live process still carries the recorded
 creation time; on Windows (and Linux with pidfd) the check and the kill go
 through one handle, so the PID cannot be recycled between them.
+
+`command_line` is the one probe whose result can hold secrets: see its docstring.
 """
 
 from __future__ import annotations
 
 import functools
+import mmap
 import os
+import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -75,6 +84,10 @@ def _platform() -> str:
     return "other"
 
 
+def _short_name(name: str) -> str:
+    return name.lower().removesuffix(".exe")
+
+
 # -- Windows ---------------------------------------------------------------
 
 _PROCESS_TERMINATE = 0x0001
@@ -86,6 +99,9 @@ _ERROR_INVALID_PARAMETER = 87
 _TH32CS_SNAPPROCESS = 0x00000002
 _WAIT_OBJECT_0 = 0
 _MAX_PATH_CHARS = 32768
+_PROCESS_COMMAND_LINE_INFORMATION = 60
+_SYSTEM_PAGEFILE_INFORMATION_EX = 144
+_STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
 
 
 @functools.lru_cache(maxsize=1)
@@ -166,6 +182,7 @@ def _win() -> Any:
         "CreateToolhelp32Snapshot": ([dword, dword], handle),
         "Process32FirstW": ([handle, ctypes.POINTER(PROCESSENTRY32W)], boolean),
         "Process32NextW": ([handle, ctypes.POINTER(PROCESSENTRY32W)], boolean),
+        "LocalFree": ([ctypes.c_void_p], ctypes.c_void_p),
     }
     for name, (argtypes, restype) in prototypes.items():
         fn = getattr(k32, name)
@@ -262,29 +279,41 @@ def _win_process_identity(pid: int) -> ProcessIdentity | None:
         _win().CloseHandle(handle)
 
 
-def _win_children_map() -> dict[int, list[int]]:
+def _win_snapshot() -> list[tuple[int, int, str]]:
+    """(PID, parent PID, executable name) of every process, without opening any."""
     import ctypes
 
     k32 = _win()
     snapshot = k32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
     if not snapshot or snapshot == k32.INVALID_HANDLE:
         raise ctypes.WinError(ctypes.get_last_error())
-    mapping: dict[int, list[int]] = {}
+    rows: list[tuple[int, int, str]] = []
     try:
         entry = k32.PROCESSENTRY32W()
         entry.dwSize = ctypes.sizeof(entry)
         ok = k32.Process32FirstW(snapshot, ctypes.byref(entry))
         while ok:
-            mapping.setdefault(entry.th32ParentProcessID, []).append(
-                entry.th32ProcessID
+            rows.append(
+                (entry.th32ProcessID, entry.th32ParentProcessID, entry.szExeFile)
             )
             ok = k32.Process32NextW(snapshot, ctypes.byref(entry))
     finally:
         k32.CloseHandle(snapshot)
+    return rows
+
+
+def _win_children_map() -> dict[int, list[int]]:
+    mapping: dict[int, list[int]] = {}
+    for pid, parent, _ in _win_snapshot():
+        mapping.setdefault(parent, []).append(pid)
     return mapping
 
 
-def _win_working_set(pid: int) -> int | None:
+def _win_process_names() -> dict[int, str]:
+    return {pid: _short_name(exe) for pid, _, exe in _win_snapshot()}
+
+
+def _win_memory_counters(pid: int) -> Any:
     import ctypes
 
     k32 = _win()
@@ -302,9 +331,172 @@ def _win_working_set(pid: int) -> int | None:
         counters.cb = ctypes.sizeof(counters)
         if not k32.K32GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
             raise ctypes.WinError(ctypes.get_last_error())
-        return int(counters.WorkingSetSize)
+        return counters
     finally:
         k32.CloseHandle(handle)
+
+
+def _win_working_set(pid: int) -> int | None:
+    counters = _win_memory_counters(pid)
+    return None if counters is None else int(counters.WorkingSetSize)
+
+
+def _win_private(pid: int) -> int | None:
+    counters = _win_memory_counters(pid)
+    return None if counters is None else int(counters.PrivateUsage)
+
+
+@functools.lru_cache(maxsize=1)
+def _win_native() -> Any:
+    """(ntdll, shell32) on private instances, for the reason `_win` gives."""
+    import ctypes
+    from ctypes import wintypes
+
+    ntdll = ctypes.WinDLL("ntdll")
+    out_length = ctypes.POINTER(wintypes.ULONG)
+    ntdll.NtQueryInformationProcess.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.ULONG, out_length,
+    ]
+    ntdll.NtQueryInformationProcess.restype = wintypes.LONG
+    ntdll.NtQuerySystemInformation.argtypes = [
+        ctypes.c_int, ctypes.c_void_p, wintypes.ULONG, out_length,
+    ]
+    ntdll.NtQuerySystemInformation.restype = wintypes.LONG
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    shell32.CommandLineToArgvW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+    shell32.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
+    return ntdll, shell32
+
+
+def _win_unicode_string() -> Any:
+    import ctypes
+    from ctypes import wintypes
+
+    class UNICODE_STRING(ctypes.Structure):
+        # Buffer is a raw address: the text is counted, not NUL-terminated.
+        _fields_ = [
+            ("Length", wintypes.USHORT),
+            ("MaximumLength", wintypes.USHORT),
+            ("Buffer", ctypes.c_void_p),
+        ]
+
+    return UNICODE_STRING
+
+
+def _win_split_command_line(line: str) -> list[str]:
+    import ctypes
+
+    # CommandLineToArgvW("") answers with *this* process's own path.
+    if not line:
+        return []
+    count = ctypes.c_int()
+    argv = _win_native()[1].CommandLineToArgvW(line, ctypes.byref(count))
+    if not argv:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return [argv[i] for i in range(count.value)]
+    finally:
+        _win().LocalFree(argv)
+
+
+def _win_command_line(pid: int) -> list[str] | None:
+    import ctypes
+    from ctypes import wintypes
+
+    handle = _win_open(pid, _PROCESS_QUERY_LIMITED_INFORMATION)
+    if handle is None:
+        return None
+    try:
+        if not _win_alive(handle):
+            return None
+        query = _win_native()[0].NtQueryInformationProcess
+        kind = _PROCESS_COMMAND_LINE_INFORMATION
+        size = wintypes.ULONG()
+        query(handle, kind, None, 0, ctypes.byref(size))  # asks for the length
+        buffer = ctypes.create_string_buffer(size.value or 1)
+        status = query(handle, kind, buffer, size.value, ctypes.byref(size))
+        if status:
+            raise OSError(f"NtQueryInformationProcess status {status & 0xFFFFFFFF:#x}")
+        string = _win_unicode_string().from_buffer(buffer)
+        line = ctypes.wstring_at(string.Buffer, string.Length // 2) if string.Length else ""
+        return _win_split_command_line(line)
+    finally:
+        _win().CloseHandle(handle)
+
+
+def _win_page_files() -> list[tuple[str, int, int]]:
+    """(name, current bytes, maximum bytes in effect) of each active page file.
+
+    The call is undocumented. It is the only one that gives the maximum in
+    effect now: a changed setting applies only after a restart.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    class SYSTEM_PAGEFILE_INFORMATION_EX(ctypes.Structure):
+        _fields_ = [
+            ("NextEntryOffset", wintypes.ULONG),
+            ("TotalSize", wintypes.ULONG),
+            ("TotalInUse", wintypes.ULONG),
+            ("PeakUsage", wintypes.ULONG),
+            ("PageFileName", _win_unicode_string()),
+            ("MinimumSize", wintypes.ULONG),
+            ("MaximumSize", wintypes.ULONG),
+        ]
+
+    query = _win_native()[0].NtQuerySystemInformation
+    size, needed = 4096, wintypes.ULONG()
+    while True:
+        buffer = ctypes.create_string_buffer(size)
+        status = query(
+            _SYSTEM_PAGEFILE_INFORMATION_EX, buffer, size, ctypes.byref(needed)
+        ) & 0xFFFFFFFF
+        if status != _STATUS_INFO_LENGTH_MISMATCH or size >= 1 << 20:
+            break
+        size = max(size * 2, needed.value)
+    if status:
+        raise OSError(f"NtQuerySystemInformation status {status:#x}")
+    files: list[tuple[str, int, int]] = []
+    offset = 0
+    while needed.value:  # nothing returned: no page file
+        record = SYSTEM_PAGEFILE_INFORMATION_EX.from_buffer(buffer, offset)
+        name = record.PageFileName
+        files.append((
+            ctypes.wstring_at(name.Buffer, name.Length // 2),
+            record.TotalSize * mmap.PAGESIZE,
+            record.MaximumSize * mmap.PAGESIZE,
+        ))
+        if not record.NextEntryOffset:
+            break
+        offset += record.NextEntryOffset
+    return files
+
+
+def _disk_free(drive: str) -> int:
+    return shutil.disk_usage(drive).free
+
+
+def _page_file_growth(
+    files: list[tuple[str, int, int]], disk_free: Callable[[str], int]
+) -> int | None:
+    """How much the page files may still grow; None when a record makes no sense.
+
+    Files on one drive share that drive's free space.
+    """
+    growth: dict[str, int] = {}
+    for name, current, maximum in files:
+        found = re.match(r"(?:\\\?\?\\)?([A-Za-z]:)\\", name)
+        if found is None or maximum < current:
+            return None
+        drive = found.group(1).upper() + "\\"
+        growth[drive] = growth.get(drive, 0) + maximum - current
+    return sum(min(grow, disk_free(drive)) for drive, grow in growth.items())
+
+
+def _win_headroom() -> int | None:
+    free = int(_win_memory_status().ullAvailPageFile)
+    growth = _page_file_growth(_win_page_files(), _disk_free)
+    return None if growth is None else free + growth
 
 
 def _win_terminate(identity: ProcessIdentity) -> bool:
@@ -392,6 +584,37 @@ def _linux_working_set(pid: int) -> int | None:
     return None if text is None else _kb_field(text, "VmRSS")
 
 
+def _linux_process_names() -> dict[int, str]:
+    names: dict[int, str] = {}
+    for entry in os.listdir("/proc"):
+        if entry.isdigit():
+            text = _read_text(f"/proc/{entry}/stat")
+            if text and ")" in text:  # comm may itself hold parentheses
+                comm = text[text.index("(") + 1 : text.rindex(")")]
+                names[int(entry)] = _short_name(comm)
+    return names
+
+
+def _linux_private(pid: int) -> int | None:
+    text = _read_text(f"/proc/{pid}/status")
+    if text is None:
+        return None
+    anonymous = _kb_field(text, "RssAnon")
+    return None if anonymous is None else anonymous + (_kb_field(text, "VmSwap") or 0)
+
+
+def _linux_command_line(pid: int) -> list[str] | None:
+    text = _read_text(f"/proc/{pid}/cmdline")
+    if text is None:
+        return None
+    return text.removesuffix("\0").split("\0") if text else []
+
+
+def _linux_headroom() -> int | None:
+    available, swap = _linux_meminfo("MemAvailable"), _linux_meminfo("SwapFree")
+    return None if available is None or swap is None else available + swap
+
+
 def _linux_terminate(identity: ProcessIdentity) -> bool:
     """Pin the process with a pidfd, verify it, then signal through the pidfd."""
     pidfd_open = getattr(os, "pidfd_open", None)
@@ -466,6 +689,30 @@ def _mac_children_map() -> dict[int, list[int]]:
         if int(pid) != ps_pid:
             mapping.setdefault(int(ppid), []).append(int(pid))
     return mapping
+
+
+def _mac_process_names() -> dict[int, str]:
+    out, ps_pid = _run_with_pid(["ps", "-A", "-o", "pid=,comm="])
+    if out is None:
+        raise OSError("ps -A failed")
+    names: dict[int, str] = {}
+    for line in out.splitlines():
+        pid, _, comm = line.strip().partition(" ")
+        if int(pid) != ps_pid:
+            names[int(pid)] = _short_name(os.path.basename(comm.strip()))
+    return names
+
+
+def _mac_command_line(pid: int) -> list[str] | None:
+    out = _run(["ps", "-ww", "-o", "args=", "-p", str(pid)])
+    if not out or not out.strip():
+        return None
+    # The program's path can hold spaces too, and `comm` gives it whole.
+    line = out.strip()
+    program = (_run(["ps", "-ww", "-o", "comm=", "-p", str(pid)]) or "").strip()
+    if program and f"{line} ".startswith(f"{program} "):
+        return [program, *line[len(program) :].split()]
+    return line.split()
 
 
 def _mac_working_set(pid: int) -> int | None:
@@ -673,6 +920,78 @@ def working_set_bytes(pid: int) -> int | None:
     if impl is None or pid <= 0:
         return None
     return _probe(f"working_set_bytes({pid})", None, lambda: impl(pid))
+
+
+def process_names() -> dict[int, str]:
+    """One snapshot: PID -> executable name, lower case, without `.exe`."""
+    impls = {
+        "win32": _win_process_names,
+        "linux": _linux_process_names,
+        "darwin": _mac_process_names,
+    }
+    impl = impls.get(_platform())
+    return {} if impl is None else _probe("process_names", {}, impl)
+
+
+def private_bytes(pid: int) -> int | None:
+    """Memory only this process holds, in RAM or paged out; resident memory on macOS."""
+    impls = {
+        "win32": _win_private,
+        "linux": _linux_private,
+        "darwin": _mac_working_set,
+    }
+    impl = impls.get(_platform())
+    if impl is None or pid <= 0:
+        return None
+    return _probe(f"private_bytes({pid})", None, lambda: impl(pid))
+
+
+def private_bytes_measure() -> str | None:
+    """What `private_bytes` counts here: "private", "resident", or None."""
+    return {"win32": "private", "linux": "private", "darwin": "resident"}.get(_platform())
+
+
+def command_line(pid: int) -> list[str] | None:
+    """The process's arguments, parsed; None when they cannot be read.
+
+    The result can hold secrets (tokens passed as arguments): never print, log
+    or store it. On macOS `ps` gives one string, so an argument after the
+    program that contains spaces is split there.
+    """
+    impls = {
+        "win32": _win_command_line,
+        "linux": _linux_command_line,
+        "darwin": _mac_command_line,
+    }
+    impl = impls.get(_platform())
+    if impl is None or pid <= 0:
+        return None
+    try:
+        return impl(pid)
+    except Exception as exc:  # noqa: BLE001 - and its message could quote the line
+        print(f"[procinfo] command_line({pid}) failed: {type(exc).__name__}", file=sys.stderr)
+        return None
+
+
+def free_commit_bytes() -> int | None:
+    """Memory Windows can still promise before it must grow a page file."""
+    if _platform() != "win32":
+        return None
+    return _probe(
+        "free_commit_bytes", None, lambda: int(_win_memory_status().ullAvailPageFile)
+    )
+
+
+def headroom_bytes() -> int | None:
+    """Memory that can still be allocated, counting swap or page file growth.
+
+    Windows: free commit plus what each page file may still grow (up to the
+    maximum in effect, limited by free disk). Linux: MemAvailable plus
+    SwapFree. Unknown (None) elsewhere.
+    """
+    impls = {"win32": _win_headroom, "linux": _linux_headroom}
+    impl = impls.get(_platform())
+    return None if impl is None else _probe("headroom_bytes", None, impl)
 
 
 def tree_working_set_bytes(root_pid: int) -> int | None:
