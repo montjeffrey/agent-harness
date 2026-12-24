@@ -29,6 +29,7 @@ the very model Chroma would have used.
 
 from __future__ import annotations
 
+import gc
 from typing import Any
 
 _EMBEDDING_FUNCTION: Any = None
@@ -43,10 +44,17 @@ def _build_embedding_function() -> Any:
 
 
 def reset() -> None:
-    """Drop the held embedder. For tests; production resolves once per run."""
+    """Forget the held embedder, or that resolving one failed."""
     global _EMBEDDING_FUNCTION, _EMBEDDING_FUNCTION_RESOLVED
     _EMBEDDING_FUNCTION = None
     _EMBEDDING_FUNCTION_RESOLVED = False
+
+
+def release() -> None:
+    """Free a held model, if any. A remembered failure stays remembered."""
+    if _EMBEDDING_FUNCTION is not None:
+        reset()
+        gc.collect()
 
 
 def default_embedding_function() -> Any:

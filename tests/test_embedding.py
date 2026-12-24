@@ -100,6 +100,32 @@ def test_a_failed_resolution_is_not_retried_on_every_query(
     assert len(attempts) == 1
 
 
+def test_release_drops_a_held_model_and_keeps_a_remembered_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    built: list[object] = []
+
+    def fake_build() -> object:
+        built.append(Embedder())
+        return built[-1]
+
+    monkeypatch.setattr(embedding, "_build_embedding_function", fake_build)
+    embedding.default_embedding_function()
+    embedding.release()
+    assert embedding.default_embedding_function() is built[1]
+
+    def broken_build() -> object:
+        built.append(None)
+        raise ImportError("No module named 'chromadb'")
+
+    embedding.reset()
+    monkeypatch.setattr(embedding, "_build_embedding_function", broken_build)
+    embedding.default_embedding_function()
+    embedding.release()
+    embedding.default_embedding_function()
+    assert built.count(None) == 1
+
+
 def test_embed_query_returns_none_when_there_is_no_embedder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

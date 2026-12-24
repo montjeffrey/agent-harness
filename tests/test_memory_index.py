@@ -499,6 +499,23 @@ def test_auto_falls_back_to_deterministic_when_no_index_exists(project: Path) ->
     assert notes and "semantic selection unavailable" in notes[0]
 
 
+def test_no_index_no_import(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        memory_index,
+        "chromadb_status",
+        lambda: pytest.fail("a project without an index must not import chromadb"),
+    )
+    project_id = memory_store.project_id_for(project)
+
+    _selector, strategy, notes = memory_index.resolve_selector(project_id, "auto")
+
+    assert strategy == "deterministic"
+    assert "agent-harness-memory index" in notes[0]
+    assert "`semantic` extra" in notes[0]
+    with pytest.raises(FileNotFoundError):
+        memory_index.resolve_selector(project_id, "semantic")
+
+
 def test_auto_uses_semantic_once_an_index_exists(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -548,10 +565,10 @@ def test_auto_import_failure_includes_the_source_checkout_install_command(
         "chromadb_unavailable_reason",
         lambda: "ImportError: incompatible sqlite runtime",
     )
+    project_id = memory_store.project_id_for(project)
+    memory_index.index_dir_for(project_id).mkdir(parents=True)
 
-    _selector, strategy, notes = memory_index.resolve_selector(
-        memory_store.project_id_for(project), "auto"
-    )
+    _selector, strategy, notes = memory_index.resolve_selector(project_id, "auto")
 
     assert strategy == "deterministic"
     assert 'python -m pip install -e ".[semantic]"' in notes[0]

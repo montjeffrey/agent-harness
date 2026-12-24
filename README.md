@@ -973,6 +973,9 @@ it declines, costs nothing, and says so on the packet. A project with a real
 objective and a real store gets semantic ranking without opting in.
 `AGENT_HARNESS_ADAPTIVE_MIN_ENTRIES` moves the size threshold;
 `AGENT_HARNESS_HOOK_STRATEGY` overrides the hook's choice entirely.
+The MCP server loads chromadb on the first call that passes this check and
+finds an index (the project's or the shared machine one), not at start-up, and
+frees the embedding model when the call is done.
 
 ```bash
 python -m pip install -e ".[semantic]"   # run from this checkout

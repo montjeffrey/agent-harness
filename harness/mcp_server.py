@@ -56,6 +56,9 @@ them as parameters.
 
 from __future__ import annotations
 
+import contextlib
+import functools
+import io
 import json
 import os
 import sys
@@ -600,6 +603,22 @@ def _task_packet(project: Path, summary: str, tags: str) -> str:
         )
 
 
+def _release_model(dispatcher):
+    """Free the embedding model once the tool call that loaded it is done."""
+
+    @functools.wraps(dispatcher)
+    def call(tool_name: str, arguments: dict) -> str:
+        from harness import embedding
+
+        try:
+            return dispatcher(tool_name, arguments)
+        finally:
+            embedding.release()
+
+    return call
+
+
+@_release_model
 def dispatch_memory(tool_name: str, arguments: dict) -> str:
     """Run one memory tool call and return plain text.
 
@@ -972,6 +991,7 @@ def _memory_search(root: Path, arguments: dict, loaded: Any) -> str:
     return memory_context.render_search_markdown(result)
 
 
+@_release_model
 def dispatch_work(tool_name: str, arguments: dict) -> str:
     """Run one local task-workspace action without requiring the MCP SDK."""
     from harness import work
@@ -1058,7 +1078,7 @@ def _build_server():
     """
     from mcp.server.fastmcp import FastMCP
 
-    mcp_app = FastMCP("agent-harness")
+    mcp_app = FastMCP("agent-harness", lifespan=_stray_output_to_stderr)
 
     def _make_graph_tool(tool_name: str):
         def _tool(term: str, depth: int = 1, memory: str = "auto") -> str:
@@ -1247,8 +1267,8 @@ def _cap_native_thread_pools() -> None:
     for a pool that never runs: this server calls no BLAS routine (embeddings
     go through onnxruntime's own pool, the vector index is hnswlib). Every
     client session spawns its own stdio server, so the waste multiplied --
-    23 open sessions held ~16 GB of commit. Pinned, the warmed server is
-    ~86 MB.
+    23 open sessions held ~16 GB of commit. Pinned, the server measured
+    ~86 MB with chromadb imported.
 
     `setdefault`, so an operator who sets the variable still wins. It must
     run before the first numpy import; OpenBLAS reads it once, at load.
@@ -1261,44 +1281,42 @@ def _cap_native_thread_pools() -> None:
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 
-def _warm_optional_native_imports() -> str | None:
-    """Import the heavy optional native stack once, on the main thread.
+def _claim_protocol_pipes() -> tuple[io.TextIOWrapper, io.TextIOWrapper]:
+    """Move the JSON-RPC pipes to private handles that nothing else can touch.
 
-    Measured on this Windows machine (2026-09-11), against the real server
-    over the real stdio transport: importing `chromadb` lazily from inside a
-    tool call NEVER completes -- >120 s, with the stack parked in numpy's
-    `_core.multiarray` native module initialization while running on an anyio
-    worker thread. The identical import costs 1.6 s in the short-lived
-    SessionStart hook and 1.7 s in the CLI, so the cost is not the import; the
-    cost is doing it off the main thread inside a running event loop.
-
-    Doing it here, before `server.run()`, moved `memory_context` from a
-    120 s timeout to 0.42 s, at a one-time startup cost of 0.92 s.
-
-    Three properties this deliberately keeps:
-
-    1. **Optional stays optional.** `chromadb` is an extra. A missing or
-       broken install returns a reason and the server starts normally on the
-       deterministic path, exactly as before.
-    2. **It never fails startup.** A memory subsystem must not stop someone
-       from working, so every exception is absorbed -- the same fail-open rule
-       the SessionStart hook lives by.
-    3. **It does not defeat the adaptive gate.** The gate's promise is that a
-       call which cannot benefit from semantic ranking does no ranking work.
-       That promise is about the *query*, not the import, and it is unchanged:
-       `resolve_selector` still decides in arithmetic alone before touching an
-       index. What changes is only WHERE the unavoidable import happens when
-       the gate does say yes.
-
-    Returns the failure reason, or None on success, so a caller can report it.
+    On Windows, while a read is pending on the standard-input pipe (the SDK
+    always has one), other code that touches that handle blocks until the read
+    ends: native libraries that look at the standard handles as they load, and
+    child processes that inherit it. So descriptor 0 becomes the null device,
+    descriptor 1 standard error, and only the returned streams reach the client.
     """
-    try:
-        from harness import memory_index
+    stdin_fd, stdout_fd = os.dup(0), os.dup(1)
+    # Python documents a duplicate of a standard stream as inheritable on Windows.
+    os.set_inheritable(stdin_fd, False)
+    os.set_inheritable(stdout_fd, False)
+    null_fd = os.open(os.devnull, os.O_RDWR)
+    os.dup2(null_fd, 0)
+    os.dup2(null_fd if sys.stderr is None else 2, 1)
+    os.close(null_fd)
+    return (
+        io.TextIOWrapper(os.fdopen(stdin_fd, "rb"), encoding="utf-8", errors="replace"),
+        io.TextIOWrapper(os.fdopen(stdout_fd, "wb"), encoding="utf-8"),
+    )
 
-        available, reason = memory_index.chromadb_status()
-        return None if available else reason
-    except Exception as exc:  # noqa: BLE001 -- see property 2 above
-        return f"{type(exc).__name__}: {exc}"
+
+# mcp 1.2.0, the oldest supported, silently ignores `lifespan`: there a stray
+# print still reaches the client, and nothing else changes.
+@contextlib.asynccontextmanager
+async def _stray_output_to_stderr(_server: Any):
+    """Point `sys.stdin`/`sys.stdout` away from the pipes while serving."""
+    # The SDK has its streams by now. `served` also keeps the pipes open:
+    # Python closes one when its last wrapper goes.
+    served = sys.stdin, sys.stdout
+    sys.stdin, sys.stdout = sys.__stdin__, sys.stderr
+    try:
+        yield {}
+    finally:
+        sys.stdin, sys.stdout = served
 
 
 USAGE = (
@@ -1334,9 +1352,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     _cap_native_thread_pools()
-    _warm_optional_native_imports()
 
     server = _build_server()
+    sys.stdin, sys.stdout = _claim_protocol_pipes()
     server.run(transport="stdio")
     return 0
 

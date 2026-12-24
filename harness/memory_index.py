@@ -511,11 +511,13 @@ def resolve_selector(
     session start in every enrolled project to rank entries that all fit
     anyway.
 
-    `auto` prefers semantic unconditionally and degrades quietly but visibly:
-    every fallback appends a note that is printed on the packet, so a user
-    who expects semantic selection is never silently served deterministic
-    results and left assuming otherwise. `adaptive` follows the same rule --
-    declining to go semantic is itself reported as a note.
+    `auto` prefers semantic unconditionally and degrades quietly but visibly.
+    It looks for a built index before it checks that chromadb is importable, so
+    when no scope in `scopes` has one, chromadb is never imported. Every
+    fallback appends a note that is printed on the packet, so a user who
+    expects semantic selection is never silently served deterministic results
+    and left assuming otherwise. `adaptive` follows the same rule -- declining
+    to go semantic is itself reported as a note.
 
     An explicit `semantic` raises instead of falling back: asking for a
     specific strategy and getting a different one without an error is exactly
@@ -559,18 +561,18 @@ def resolve_selector(
     built = {scope: path for scope, path in dirs.items() if path.exists()}
 
     problem: str | None = None
-    if not chromadb_available():
+    if not built:
+        problem = (
+            f"no semantic index at {next(iter(dirs.values()))} -- run "
+            f"`agent-harness-memory index` to build one (needs the `semantic` extra)"
+        )
+    elif not chromadb_available():
         reason = chromadb_unavailable_reason()
         problem = (
             "chromadb is not importable"
             + (f" ({reason})" if reason else "")
             + '; from this checkout run `python -m pip install -e ".[semantic]"`, then '
             "run `agent-harness-memory index`"
-        )
-    elif not built:
-        problem = (
-            f"no semantic index at {next(iter(dirs.values()))} -- run "
-            f"`agent-harness-memory index` to build one"
         )
     else:
         unreadable = [
