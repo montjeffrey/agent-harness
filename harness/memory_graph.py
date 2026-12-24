@@ -40,7 +40,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
-from harness import graph_location, graph_query
+from harness import graph_location, graph_query, graph_sql
 
 # What `harness.memory_context` accepts as its `annotator` seam: one entry in,
 # zero or more impact mappings out. Each mapping carries a pre-rendered
@@ -186,8 +186,13 @@ def build_symbol_index(graph: Mapping) -> SymbolIndex | None:
 
     by_label: dict[str, list[str]] = {}
     for nid, node in index.nodes.items():
-        key = _normalize(str(node.get("label") or ""))
-        if key:
+        if node.get("superseded") or "named_in" in node:
+            continue  # not where the table is; see `graph_sql`
+        label = str(node.get("label") or "")
+        keys = {_normalize(label)}
+        if "sql_name" in node:
+            keys.add(_normalize(node["sql_name"]))
+        for key in keys - {""}:
             by_label.setdefault(key, []).append(nid)
     return SymbolIndex(index.nodes, index.in_edges, by_label)
 
@@ -205,9 +210,13 @@ def resolve_unique(term: str, index: SymbolIndex) -> str | None:
     if not key:
         return None
     matches = index.by_label.get(key)
-    if matches is not None and len(matches) == 1:
-        return matches[0]
-    return None
+    if matches is None:
+        # `public.orders`, where the graph has the table as `orders`.
+        matches = [
+            nid for nid in index.by_label.get(_normalize(graph_sql.sql_name(term)), ())
+            if "sql_name" in index.nodes[nid]
+        ]
+    return matches[0] if len(matches) == 1 else None
 
 
 def blast_radius(node_id: str, index: SymbolIndex) -> tuple[int, list[str]]:
@@ -293,7 +302,7 @@ def build_annotator(
         # It is not a problem and does not deserve a note.
         return None, []
 
-    graph = graph_location.load_graph_metadata(path)
+    graph = graph_sql.fold_references(graph_location.load_graph_metadata(path))
     if graph is None:
         return None, [
             f"code graph at {path} could not be read (invalid or truncated); "

@@ -539,18 +539,36 @@ def check_git() -> CheckResult:
     )
 
 
-def check_graphify() -> CheckResult:
+def _importable(module: str) -> bool:
     try:
-        spec = importlib.util.find_spec("graphify")
+        return importlib.util.find_spec(module) is not None
     except (ImportError, ValueError):
-        spec = None
-    if spec is not None:
-        return CheckResult("PASS", "graphify", "python module importable")
-    return CheckResult(
-        "WARN", "graphify",
-        "module not importable -- graph_query works on an existing graph, but "
-        "graph_refresh needs it (pip install graphifyy)",
-    )
+        return False
+
+
+def check_graphify() -> CheckResult:
+    """PASS if graphify and its optional SQL parser are both importable, else WARN.
+
+    Without the parser graphify still builds a graph, with no `.sql` file in
+    it, and says so only in its own build output.
+    """
+    if not _importable("graphify"):
+        return CheckResult(
+            "WARN", "graphify",
+            "module not importable -- graph_query works on an existing graph, but "
+            'graph_refresh needs it (pip install "graphifyy[sql]")',
+        )
+    if not _importable("tree_sitter_sql"):
+        # Names the parser, not `graphifyy[sql]`: `pipx inject` skips a package
+        # the environment already has, and graphify is already here.
+        return CheckResult(
+            "WARN", "graphify",
+            "python module importable, but its SQL parser is missing -- .sql files are left "
+            "out of the graph (pip install tree-sitter-sql, or with pipx: "
+            "pipx inject agent-harness-kit tree-sitter-sql; reinstalling with the graph extra "
+            "also brings it), then refresh the graph",
+        )
+    return CheckResult("PASS", "graphify", "python module and its SQL parser importable")
 
 
 def check_mcp() -> CheckResult:

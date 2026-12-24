@@ -85,6 +85,10 @@ HOOK_SPECS: tuple[HookSpec, ...] = (
         matcher="Edit|MultiEdit|Write|NotebookEdit",
         timeout=10,
     ),
+    # The graph's answer beside a Grep for a symbol. User scope because it
+    # is silent wherever there is no graph, and the user-scope install is
+    # the common one; it only adds context, never denies.
+    HookSpec(event="PostToolUse", script="hooks/claude/grep_graph_hint.py", matcher="Grep", timeout=10),
     # Progress capture. Stop fires once per turn, so work survives a crash or
     # a quota kill mid-session; SessionEnd sweeps up commits made after the
     # last turn. The same script handles both and is idempotent, so the pair
@@ -137,11 +141,23 @@ def render_hook_command(python_exe: str, script_path: Path) -> str:
     return f"{python_token} {script_token}"
 
 
-def render_hook_entry(spec: HookSpec, harness_root: Path, python_exe: str) -> dict:
-    hook: dict = {
-        "type": "command",
-        "command": render_hook_command(python_exe, harness_root / spec.script),
-    }
+def render_hook_entry(
+    spec: HookSpec, harness_root: Path, python_exe: str, *, exec_form: bool = False
+) -> dict:
+    """Render one hook group.
+
+    `exec_form` writes the interpreter as `command` and the script as the one
+    `args` element -- the form a profile kit converts string hooks into so
+    they launch without a shell. An update keeps whichever form the existing
+    entry has, so a re-run does not undo that conversion.
+    """
+    script_path = harness_root / spec.script
+    hook: dict = {"type": "command"}
+    if exec_form:
+        hook["command"] = str(Path(python_exe)).replace("\\", "/")
+        hook["args"] = [str(script_path).replace("\\", "/")]
+    else:
+        hook["command"] = render_hook_command(python_exe, script_path)
     if spec.timeout is not None:
         hook["timeout"] = spec.timeout
     entry: dict = {"hooks": [hook]}
@@ -156,13 +172,31 @@ def _is_ours(entry: object, leaf: str) -> bool:
     Matched on the script's file name rather than the whole command: the
     interpreter path changes on every reinstall, so a full-string comparison
     would treat a re-run as a brand new hook and append a duplicate.
+
+    An exec-form hook keeps the interpreter in `command` and the script in
+    `args`, so an `args` element whose file name is the leaf counts too.
     """
     if not isinstance(entry, dict):
         return False
     for hook in entry.get("hooks", []):
-        if isinstance(hook, dict) and leaf in str(hook.get("command", "")):
+        if not isinstance(hook, dict):
+            continue
+        if leaf in str(hook.get("command", "")):
+            return True
+        args = hook.get("args")
+        if isinstance(args, list) and any(
+            str(arg).replace("\\", "/").rsplit("/", 1)[-1] == leaf for arg in args
+        ):
             return True
     return False
+
+
+def _is_exec_form(entry: object) -> bool:
+    """Does any hook in this group launch its program directly (`args` list)?"""
+    return isinstance(entry, dict) and any(
+        isinstance(hook, dict) and isinstance(hook.get("args"), list)
+        for hook in entry.get("hooks", [])
+    )
 
 
 def merge_hooks(
@@ -200,6 +234,8 @@ def merge_hooks(
         entries = hooks.setdefault(spec.event, [])
         for index, existing in enumerate(entries):
             if _is_ours(existing, leaf):
+                if _is_exec_form(existing):
+                    desired = render_hook_entry(spec, harness_root, python_exe, exec_form=True)
                 if existing == desired:
                     actions.append(f"{spec.event}/{leaf}: already current")
                 else:

@@ -22,8 +22,10 @@ portable capabilities inside any project:
    blocks direct reads of `graph.json` and redirects to the query CLI, plus
    guidance baked into the instruction block.
 6. **Self-healing graph checks** -- a SessionStart hook (Claude Code) that
-   detects a missing or stale graph at the start of every session and hands
-   the agent the exact build/refresh command.
+   detects a stale graph at the start of every session and reports the manual
+   command. Once you switch automatic refresh on for the machine, repositories
+   enrolled on it get a local background refresh instead, and the session is
+   told in one line.
 
 This project only *generalizes* tooling -- it does not replace project-specific
 CI, git hooks, or CRM/business logic. Install it into any repo with one
@@ -190,7 +192,8 @@ python harness/doctor.py /path/to/your/project            # same report, standal
 | Target `.claude/settings.json` valid JSON | FAIL | `--hooks` merge would corrupt it |
 | Target dir writable / is a dir | FAIL | install can't proceed |
 | Broken `key_command` in `~/.agent-harness/config.json` | FAIL | graph refresh would fail |
-| graphify importable | WARN | queries work; refresh needs `pip install graphifyy` |
+| graphify importable | WARN | queries work; refresh needs `pip install "graphifyy[sql]"` |
+| graphify's SQL parser importable | WARN | `.sql` files are left out of the graph; `pip install tree-sitter-sql`, then refresh |
 | LLM backend configured (`HARNESS_GRAPH_BACKEND`) | WARN | community names silently degrade without it |
 | git on PATH | WARN | no graph staleness detection |
 | Any agent CLI detected | WARN | harness installs, but nobody's reading it yet |
@@ -243,6 +246,18 @@ By default the query CLI walks up from the current working directory looking
 for `graphify-out/graph.json`. Pass `--graph PATH` to point at a specific
 file instead.
 
+**SQL tables.** When the graph covers `.sql` files, a table answers to its
+name with or without schema and quotes (`orders`, `public.orders`), and
+`callers` and `impact` count every SQL file the graph links to it. Tables of
+one name in two schemas stay apart. A table created again in a test gives way
+to the real one, and among migrations the newest file that creates it stands
+for the table, also when that is a later `IF NOT EXISTS`; `find` still lists
+the earlier ones. Where it is not clear which file creates a name, the graph does
+not guess: its uses are one row, after every result that has a place. The graph
+does not hold everything SQL says: row-level security policies are not in it,
+it misses some uses inside function bodies, and it has no links from
+application code to tables. Search the text as well before you change a table.
+
 ### Semantic search (`[semantic]` extra)
 
 `search` adds a ChromaDB-backed semantic query over node text (label,
@@ -286,6 +301,61 @@ python harness/graph_refresh.py <repo-root>          # fast: AST update + commun
 python harness/graph_refresh.py <repo-root> --full   # full LLM re-documentation
 ```
 
+**Automatic refresh (off by default).** The SessionStart graph check only
+reports a stale, corrupt or missing graph, with the manual command, until you
+switch automatic refresh on for this machine:
+
+```bash
+python harness/graph_auto.py enable     # or set AGENT_HARNESS_GRAPH_AUTO=1
+python harness/graph_auto.py status     # on or off, why, and the state folder
+python harness/graph_auto.py disable    # or set AGENT_HARNESS_GRAPH_AUTO=0
+```
+
+The environment variable wins over the switch file
+(`~/.agent-harness/graph-auto/enabled`): `0`, `off`, `false` or `no` forces it
+off, `1`, `on`, `true` or `yes` forces it on. With it off, the check does one
+environment read and one file check, no more than it did before.
+
+With it on, the graph is refreshed only in primary checkouts of repositories
+enrolled on this machine (a cloned repository cannot grant itself that
+consent), and only when `graphify-out/` is git-ignored (enrolment lists it in
+`.git/info/exclude`), holds no file git tracks, and is not a symbolic link.
+A linked git worktree never builds a graph of its own: the session is pointed
+at the primary checkout's graph, and a stale or missing one is refreshed for
+the primary. That graph describes the primary checkout's commit, not the
+worktree's branch. Only one refresh runs on the machine at a time; if another
+repository's refresh is running, the session is told and this repository is
+requested again at its next session start, so a repository whose sessions only
+ever start during another's long refresh keeps waiting.
+
+A refresh starts when the graph was built at a different commit than HEAD, is
+corrupt, or is missing; uncommitted edits neither trigger nor suppress it. It
+starts one detached background `graphify update` and tells the session in one
+line. That is an AST pass with no hosted model, but it is not always cheap: on
+a large repository it can take as long as a full build (several minutes), so
+it runs on half the machine's cores unless you set `GRAPHIFY_MAX_WORKERS`.
+Variables whose names look like credentials (key, token, secret, password,
+auth, service addresses) are removed from the worker's environment, even when
+a backend is configured; the filter works on names, so a secret under an
+unrelated name is still passed on. If a semantic index already exists, its
+update may load or download a local embedding model. Community names from an
+earlier model-backed `label` pass may revert to placeholders until the next
+manual refresh.
+
+After a refresh that failed or did not finish, the session is told and nothing
+retries for that commit for an hour. After one that succeeded but left the
+graph behind, the session is told once and nothing retries for that commit at
+all. A request that never produced a worker is made again after a minute, and
+after three in a row the session is told and it rests for an hour. In every
+case you can run `python harness/graph_auto.py run <repo-root>` by hand. The
+lock, state and log are kept outside your repositories, in
+`~/.agent-harness/graph-auto/` (`refresh.lock`, and per repository
+`<project-id>/state.json` and `<project-id>/refresh.log`). Inside a repository
+only `graphify-out/` is written: by graphify, by the update of a semantic
+index that already exists there, and by a small `harness-verified.json` when a
+refresh finds nothing to change. graphify then keeps the older commit in
+`graph.json`, and that file says which commit the graph was checked at.
+
 For a new project, use the repairable one-command route instead of running
 individual graphify steps yourself:
 
@@ -294,10 +364,11 @@ agent-harness-enroll /path/to/project
 ```
 
 It initializes memory first, then attempts a local AST graph build, then
-builds the local semantic index when available. A missing `graphifyy` or
-unavailable semantic dependency makes the command return `1` with an
-actionable diagnostic, but leaves memory usable. After installing the missing
-dependency, rerun the exact same command; it is idempotent.
+builds the local semantic index when available. A missing graphify
+(`pip install "graphifyy[sql]"`) or unavailable semantic dependency makes the
+command return `1` with an actionable diagnostic, but leaves memory usable.
+After installing the missing dependency, rerun the exact same command; it is
+idempotent.
 
 The default graph build does not call an LLM. Opt into Graphify's more
 expensive semantic extraction only after explicitly configuring a backend:
@@ -537,8 +608,10 @@ short pointer so the harness content lives in one place.
   from PyPI: both belong to unrelated projects (see the note in the Quickstart)
 - `pytest` for running the test suite (`pip install pytest`, or
   `pip install -e ".[dev]"`)
-- [graphify](https://pypi.org/project/graphify/) installed separately and
-  available as `python -m graphify ...` if you want to build/refresh graphs
+- [graphify](https://pypi.org/project/graphifyy/), available as
+  `python -m graphify ...`, if you want to build/refresh graphs. The `[graph]`
+  extra installs it with its SQL parser; by hand that is
+  `pip install "graphifyy[sql]"`
 - `chromadb>=0.5` (`python -m pip install -e ".[semantic]"` from this checkout) only if you want
   the `search` subcommand -- everything else works without it
 
@@ -587,7 +660,7 @@ python harness/telemetry.py tail [-n N] [--agent AGENT] [--project P]
 python harness/telemetry.py aggregate [--by agent|project] [--since ISO8601]
 python harness/telemetry.py export --to DIR
 python harness/telemetry.py baseline [--from DIR] [--days N] [--min-turns 3] [--by machine|project|month] [--json OUT]
-python harness/telemetry.py machine [--label TEXT] [--export-to DIR]
+python harness/telemetry.py machine [--label TEXT] [--export-to DIR] [--show-salt] [--set-salt HEX|-]
 ```
 
 `baseline` rolls usage up per session and reports the efficiency KPIs
@@ -597,8 +670,63 @@ retrieval-to-remember ratio, first-turn context, cache-hit ratio). See
 they mean and the targets. To compare machines, point `export --to` at the
 same synced folder (OneDrive, Dropbox) on each one, then run
 `baseline --from` on that folder. The export drops local file paths and
-replaces each project path with a hash of its git remote (or of its
-directory name), so the same repository has the same key everywhere.
+replaces each project path with a keyed hash (HMAC-SHA256) of its git remote
+(or of its directory name). The key is a secret salt of 32 random bytes in
+`~/.agent-harness/project-key-salt`, made on first use (owner-only on POSIX)
+and never written into an export, so someone who can read the synced folder
+cannot confirm a guessed project name by hashing it. For the same repository
+to get the same key on every machine, copy the salt once from your first
+machine to each of the others:
+
+```bash
+agent-harness-telemetry machine --show-salt    # on the first machine: the only command that prints it
+agent-harness-telemetry machine --set-salt -   # on each other machine; paste it, then Enter
+```
+
+`--set-salt -` reads the salt from stdin so it stays out of shell history: at
+a terminal it prompts with the input hidden, and it also accepts a pipe. A
+terminal that Python does not see as one (Git Bash without `winpty`, for
+example) gets no prompt and shows what you paste.
+`--set-salt HEX` also works but prints a warning, because the value then sits
+in shell history and the process list. A salt is exactly 64 hex characters and
+not one repeated byte. Use the value `--show-salt` printed and do not invent
+one: a salt someone can guess protects nothing. Treat it like a password and
+keep it out of the synced folder. A machine without the shared salt makes its
+own, and its projects then get keys that do not group with the other
+machines'.
+
+If the salt file is missing on first use, it is created. A salt that goes
+missing after it was made or set on this machine is not re-created: every
+command that needs it, `baseline` included, stops and says to restore
+it with `--set-salt -`, or which two files to delete if you accept new keys
+(the marker `~/.agent-harness/project-key-salt.made` and the key cache
+`~/.agent-harness/telemetry/project_keys.json`). When the marker or the cache
+cannot be opened at that moment, the command stops as well and asks you to
+run it again rather than delete anything. If the file is empty,
+damaged, unreadable or locked, or cannot be written, commands stop with a
+one-line error instead of making a new one, because a new salt would silently
+re-key every project. Run `--set-salt -` to repair a damaged one.
+
+Upgrading from unsalted keys. Upgrade every machine that shares the folder
+together: an older version does not understand the new `git2:` and `dir2:`
+keys, and this version reads an older machine's `git:` and `dir:` keys as "no
+project". Unsalted keys are dropped (written as null) rather than copied into
+a new export, and the next export on each upgraded machine rewrites that
+machine's own month files from its local store. Three things are left to you:
+
+- **Purge the old versions.** Empty the synced folder's version history and
+  the provider's recycle bin. An old file and its rewritten copy hold the same
+  records (same session id and time), so anyone who can read both can pair
+  each new salted key with its old unsalted one, and an unsalted key can be
+  confirmed by hashing a guessed project name. Until the old versions are
+  gone, the salt does not protect projects exported before the upgrade.
+- **Delete folders no machine will rewrite.** The folder of a retired or
+  reinstalled machine, or of one not upgraded yet, keeps its unsalted keys in
+  the live folder.
+- **Expect one split.** A project whose checkout was deleted before the
+  upgrade loses its remote-based key, because the old cache held only the
+  hash. It is exported under its directory name from then on, so it can show
+  as a separate project from the same repository on another machine.
 
 To keep that folder current without running `export` by hand, set it once
 per machine:
@@ -709,6 +837,44 @@ modified. Finishing releases path claims but deliberately does not rebase,
 merge, delete branches, or delete worktrees. Use the matching MCP tools
 (`work_start`, `work_status`, `work_diff`, `work_finish`) when the client has
 the harness server registered.
+
+#### Task packets
+
+A planner can split a large change into packets and write them as one JSON
+plan file. `packet check` verifies the plan without a model, the graph or
+memory: every packet is complete, dependencies exist and do not cycle, no two
+independent packets claim overlapping paths (letter case and Unicode spelling
+ignored), and the paths agree with the files at the plan's base commit: an
+edited path is a file there, a created one is new, and none goes through a
+symbolic link or into `.git`. It also prints which
+packets may run in parallel (waves). `packet show` renders one packet as the
+short Markdown document an executor works from.
+
+```bash
+agent-harness-work packet new rate-limit-headers --title "Rate-limit headers"
+agent-harness-work packet check rate-limit-headers   # exit 0 ready, 1 problems, 2 unreadable
+agent-harness-work packet show rate-limit-headers    # packets and waves
+agent-harness-work packet show rate-limit-headers p1-header-helper
+```
+
+`new` writes an unfinished skeleton (so `check` fails on it until it is filled
+in) and never overwrites an existing plan. The plan lives at
+`~/.agent-harness/work/<repository-id>/plans/<plan-id>/plan.json`, outside the
+repository; the planner owns the file and the harness only reads it. Pass
+`--file PATH` to `check` or `show` to use a plan that is not stored yet.
+
+A plan is `{"schema": 1, "id", "title", "base", "packets": [...]}` with `base`
+a full commit sha. A packet has `id`, `title`, `goal`, `checks`
+(`{"command": [...], "expect"}`), `acceptance`, at least one path in `edit`
+(`{"path", "symbol"?}`) or `create`, and either `red_test` (`path`, `names`,
+`command`, `expect`) or `no_red_test` with a one-line reason; `depends_on`,
+`read` (`{"path", "lines"?, "why"?}`) and `out_of_scope` are optional.
+Unknown keys are errors. Commands are lists of strings, not shell lines, and
+nothing here runs them; write them to be started from the top of the checkout,
+with exit code 0 as success. `expect` is for the reader.
+A rendered packet is limited to 6,000 characters: `read` entries are dropped
+from the end first and the count is printed; a packet too large without them
+must be split. A plan holds at most 200 packets.
 
 | Entry field | Notes |
 |---|---|
@@ -970,11 +1136,10 @@ the scope the flag does not default to:
 [memory] 6 machine proposals unreviewed, oldest 23d -- run `agent-harness-memory review --scope machine`
 ```
 
-Also not yet included, each tracked separately in `ROADMAP.md`: scope-drift
-detection, cross-project relationship proposals, contradiction detection, and
-the optional AI summarization pass. Task and blocker state needs no
-reconciliation here -- `review` and the task tools already enforce those
-transitions at write time.
+Also not yet included: scope-drift detection, cross-project relationship
+proposals, contradiction detection, and the optional AI summarization pass.
+Task and blocker state needs no reconciliation here -- `review` and the task
+tools already enforce those transitions at write time.
 
 Exit codes: `0` success, `1` nothing to do (e.g. `status` before `init`),
 `2` input rejected.

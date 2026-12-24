@@ -28,6 +28,17 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 
 ### Added
 
+- Acceptance policy for agent-recorded memory (`harness/memory_policy.py`).
+  `{"memory_acceptance": "auto"}` in `~/.agent-harness/config.json` lets
+  curation accept notes an agent recorded with `remember` in a trusted store
+  without a human; the default, and any missing, malformed or unrecognised
+  value, is `review` (unchanged behaviour). Auto-accepted entries are marked
+  `source.auto`, keep `confidence: inferred`, render as `(auto)` in the
+  context packet and session-start list, and are not promoted into
+  `durable.md`. Everything else still waits for review: `relationship`
+  entries, changed document pointers, progress pointers, hand-off drafts, and
+  entries quoting a confirmation. The setting is read only from the home
+  directory, so a cloned repository cannot turn it on.
 - Review policy in the user-scope memory rules (`templates/MEMORY.protocol.md`,
   written into `~/.claude/CLAUDE.md` by `agent-harness-setup`), so every
   session on the machine gets it: single-purpose PRs under about 500 changed
@@ -62,6 +73,17 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
   `AGENT_HARNESS_HANDOFF_MAX_CHARS`, 0 disables) after the table of contents,
   which no longer lists those ids. Registered at user scope and in the
   project settings fragment.
+- Automatic code graph refresh, off by default (`harness/graph_auto.py enable`,
+  or `AGENT_HARNESS_GRAPH_AUTO=1`). When the SessionStart graph check finds the
+  graph stale, corrupt or missing, it starts one detached `graphify update` and
+  says so in one line. No hosted model is called, and variables with
+  credential-like names are not passed on. Only primary checkouts of enrolled
+  repositories are refreshed, one at a time per machine, on half the cores
+  unless `GRAPHIFY_MAX_WORKERS` is set; on a large repository an update can
+  take as long as a full build. A linked worktree never builds and is pointed
+  at the primary checkout's graph. Failed attempts rest for an hour. State,
+  lock and log live in `~/.agent-harness/graph-auto/`. With it off, the check
+  reports exactly as before.
 
 - Cross-machine usage benchmarking (see
   `docs/benchmarks/2026-10-14-usage-baseline.md`). Telemetry schema 2 adds
@@ -79,6 +101,15 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
   `machine.json`, never exported); with one set, that daily run is
   `collect --then-export`, which exports under the collect lock and records
   its outcome for `machine` to show, so synced folders fill hands-off.
+- Task packets: `agent-harness-work packet new | check | show`. A planner
+  splits a large change into packets in one JSON plan file outside the
+  repository; each packet names its exact files, the test that must fail
+  first, its checks, acceptance and what is out of scope. `check` needs no
+  model, graph or memory: it reports incomplete packets, dependency cycles,
+  independent packets that share a file, and paths that do not match the base
+  commit, then prints which packets may run in parallel. `show` renders one
+  packet in at most 6,000 characters. Nothing runs a plan's commands or starts
+  a task from it.
 
 
 - On-demand MCP gate (`agent-harness-gate`, `harness.mcp_gate`): one small
@@ -162,6 +193,13 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 
 ### Fixed
 
+- Graph lookups of SQL tables. A SQL file that uses a table it does not create
+  gives graphify a second node for it with no source file, so
+  `graph_callers orders` was ambiguous and `graph_find` listed rows without a
+  location. Those uses now count for the table itself, in the CLI, the MCP
+  tools and the memory packet's graph notes (`harness/graph_sql.py`). Names match by schema;
+  where the creating file is not clear, the uses are one row ranked last.
+  Graphs without SQL give the same answers as before.
 - The Claude Code telemetry collector counted each API response once per
   transcript line (a response is often written as several lines with one
   `message.id`). It also skipped subagent transcripts and failed to open
@@ -199,6 +237,12 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 
 ### Changed
 
+- The `graph` extra now asks for `graphifyy[sql]`, so the code graph covers
+  `.sql` files. Without graphify's SQL parser those files were left out, with
+  one line in the build output as the only sign. `agent-harness-doctor` warns
+  when the parser is missing, and the install advice names it. An existing
+  install gets it on reinstall, or with
+  `pipx inject agent-harness-kit tree-sitter-sql`; refresh the graph after.
 - `install.py` (repo root) is now a thin shim that re-exports
   `harness.install_cli`'s public names, kept for `./setup.sh` / `.\setup.ps1`
   and any existing `python install.py ...` muscle memory in a source
@@ -210,6 +254,15 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
   to an "Install from source" subsection.
 - `MANIFEST.in`: `install.py` is no longer excluded from the sdist (it's the
   shim described above, and the sdist should contain full source).
+- Telemetry exports key projects with HMAC-SHA256 under a secret per-machine
+  salt (`~/.agent-harness/project-key-salt`) instead of a plain hash, so
+  someone who can read the synced folder cannot confirm a guessed project name.
+  Copy the salt once to each other machine (`agent-harness-telemetry machine
+  --show-salt`, then `--set-salt -`) to keep the same key for the same
+  repository, and upgrade machines that share a folder together: new keys start
+  with `git2:` or `dir2:`, and unsalted keys are dropped from new exports. A
+  salt that goes missing is reported, never silently replaced. The README lists
+  what to purge from the synced folder after upgrading.
 
 ## [0.1.0] - 2026-07-15
 
