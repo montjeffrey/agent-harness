@@ -34,8 +34,9 @@ MISSING_PID = 2**30 + 4
 MB = 1024 * 1024
 
 
-def _spawn(code: str, **kwargs: object) -> subprocess.Popen:
-    return subprocess.Popen([sys.executable, "-c", code], **kwargs)  # type: ignore[call-overload]
+def _spawn(code: str, *args: str, **kwargs: object) -> subprocess.Popen:
+    argv = [sys.executable, "-c", code, *args]
+    return subprocess.Popen(argv, **kwargs)  # type: ignore[call-overload]
 
 
 def _wait_dead(identity: procinfo.ProcessIdentity, timeout: float = 10.0) -> bool:
@@ -403,13 +404,17 @@ def test_process_names_has_this_interpreter() -> None:
 def test_command_line_of_a_child_is_parsed() -> None:
     # `ps` on macOS joins arguments with spaces and may escape non-ASCII.
     extra = ["plain"] if sys.platform == "darwin" else ['two words "quoted"', "caf\u00e9"]
-    proc = subprocess.Popen([sys.executable, "-c", SLEEPER, *extra])
-    try:
-        args = procinfo.command_line(proc.pid)
-        assert args is not None and args[-len(extra) :] == extra
-    finally:
-        proc.kill()  # this test's own child
-        proc.wait(timeout=10)
+    # Linux shows no arguments until the exec is complete, a moment after Popen
+    # returns, so wait until the child says that it runs.
+    code = "print(flush=True); " + SLEEPER
+    with _spawn(code, *extra, stdout=subprocess.PIPE) as proc:
+        try:
+            assert proc.stdout is not None
+            proc.stdout.readline()
+            args = procinfo.command_line(proc.pid)
+        finally:
+            proc.kill()  # this test's own child
+    assert args is not None and args[-len(extra) :] == extra
     assert procinfo.command_line(proc.pid) is None
     assert procinfo.command_line(0) is None
 
