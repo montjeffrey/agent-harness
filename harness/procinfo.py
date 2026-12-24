@@ -31,7 +31,6 @@ import functools
 import mmap
 import os
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -175,6 +174,10 @@ def _win() -> Any:
         "TerminateProcess": ([handle, wintypes.UINT], boolean),
         "WaitForSingleObject": ([handle, dword], dword),
         "GlobalMemoryStatusEx": ([ctypes.POINTER(MEMORYSTATUSEX)], boolean),
+        "GetDiskFreeSpaceExW": (
+            [wintypes.LPCWSTR] + [ctypes.POINTER(ctypes.c_ulonglong)] * 3,
+            boolean,
+        ),
         "K32GetProcessMemoryInfo": (
             [handle, ctypes.POINTER(PROCESS_MEMORY_COUNTERS_EX), dword],
             boolean,
@@ -473,7 +476,14 @@ def _win_page_files() -> list[tuple[str, int, int]]:
 
 
 def _disk_free(drive: str) -> int:
-    return shutil.disk_usage(drive).free
+    # `shutil.disk_usage` makes the same call, but `shutil` loads the compression
+    # modules, which takes longer than all of `headroom_bytes`.
+    import ctypes
+
+    free = ctypes.c_ulonglong()
+    if not _win().GetDiskFreeSpaceExW(drive, None, None, ctypes.byref(free)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return free.value
 
 
 def _page_file_growth(
@@ -940,6 +950,18 @@ def process_names() -> dict[int, str]:
     }
     impl = impls.get(_platform())
     return {} if impl is None else _probe("process_names", {}, impl)
+
+
+def process_table() -> tuple[dict[int, str], dict[int, list[int]]]:
+    """`process_names()` and `children_map()`; on Windows from one snapshot, the slow part."""
+    if _platform() != "win32":
+        return process_names(), children_map()
+    names: dict[int, str] = {}
+    children: dict[int, list[int]] = {}
+    for pid, parent, exe in _probe("process_table", [], _win_snapshot):
+        names[pid] = _short_name(exe)
+        children.setdefault(parent, []).append(pid)
+    return names, children
 
 
 def private_bytes(pid: int) -> int | None:

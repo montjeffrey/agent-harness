@@ -11,12 +11,13 @@ from __future__ import annotations
 import io
 import json
 import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
-from harness import memory_store, work
+from harness import memory_store, procinfo, work
 from hooks.claude import memory_context_hook as hook
 
 NOW = datetime(2026, 9, 11, 12, 0, tzinfo=timezone.utc)
@@ -41,6 +42,8 @@ Ship the table of contents.
 def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(hook.STRATEGY_ENV, raising=False)
     monkeypatch.delenv(hook.MAX_CHARS_ENV, raising=False)
+    # Unknown, so no test depends on how much memory this machine has free.
+    monkeypatch.setattr(procinfo, "headroom_bytes", lambda: None)
 
 
 @pytest.fixture
@@ -257,3 +260,82 @@ def test_the_hint_never_parses_the_graph(project: Path, monkeypatch) -> None:
     monkeypatch.setattr(graph_location, "load_graph_metadata",
                         lambda *a: (_ for _ in ()).throw(AssertionError("parsed the graph")))
     assert hook.navigation_hint(project) == graph_location.NAV_HINT
+
+
+# --- the low-memory notice ----------------------------------------------------
+
+GIB = 1024**3
+
+
+@pytest.fixture
+def headroom(monkeypatch: pytest.MonkeyPatch):
+    """Sets the headroom of a 16 GB machine, whose free commit is always 2 GB."""
+    monkeypatch.setattr(procinfo, "total_memory_bytes", lambda: 16 * GIB)
+    monkeypatch.setattr(procinfo, "free_commit_bytes", lambda: 2 * GIB)
+    return lambda probe: monkeypatch.setattr(procinfo, "headroom_bytes", probe)
+
+
+def _start_session(root: Path, packet: str, monkeypatch, capsys) -> str:
+    monkeypatch.setattr(hook, "emit", lambda *_: packet)
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"cwd": str(root)})))
+    assert hook.main([]) == 0
+    return capsys.readouterr().out
+
+
+@pytest.mark.parametrize("packet", ["PACKET\n", ""], ids=["enrolled", "unenrolled"])
+def test_low_headroom_adds_one_line(packet: str, headroom, tmp_path: Path, monkeypatch, capsys) -> None:
+    headroom(lambda: 2 * GIB)
+    out = _start_session(tmp_path, packet, monkeypatch, capsys)
+    assert out.startswith(packet)
+    notice = out.removeprefix(packet)
+    assert (notice.count("\n"), notice[-1:]) == (1, "\n")
+    assert "2.0 GB" in notice
+    assert "`agent-harness-footprint`" in notice
+
+
+@pytest.mark.parametrize(
+    "probe",
+    [
+        pytest.param(lambda: 14 * GIB, id="page file can still grow by 12 GB"),
+        pytest.param(lambda: 3 * GIB, id="at the mark"),
+        pytest.param(lambda: None, id="unknown"),
+        pytest.param(lambda: 1 // 0, id="probe fails"),
+    ],
+)
+def test_headroom_that_is_not_low_adds_nothing(probe, headroom, tmp_path: Path, monkeypatch, capsys) -> None:
+    headroom(probe)
+    assert _start_session(tmp_path, "PACKET\n", monkeypatch, capsys) == "PACKET\n"
+
+
+# Times what every session start loads, then all that the notice adds: its imports,
+# the real reading and, because a low answer then replaces it, the session count.
+TIMED_NOTICE = """
+import time
+from hooks.claude import memory_context_hook as hook
+start = time.perf_counter()
+hook._harness()
+loaded = time.perf_counter()
+from harness import procinfo
+read = procinfo.headroom_bytes
+procinfo.headroom_bytes = lambda: (read(), 2 * 1024**3)[1]
+procinfo.total_memory_bytes = lambda: 16 * 1024**3
+assert hook.low_memory_notice()
+print(loaded - start, time.perf_counter() - loaded)
+"""
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="headroom is unknown there, so nothing is counted")
+def test_low_headroom_notice_takes_under_50_ms() -> None:
+    """Loading takes about 30 ms at full speed. Windows slows a background window's
+    programs several times, so the limit grows with it. One good run in five is enough."""
+    runs = []
+    for _ in range(5):
+        run = subprocess.run(
+            [sys.executable, "-c", TIMED_NOTICE], cwd=Path(__file__).resolve().parents[1],
+            capture_output=True, text=True, check=True, timeout=60,
+        )
+        loading, notice = map(float, run.stdout.split())
+        if notice < max(0.05, loading * 5 / 3):
+            return
+        runs.append((loading, notice))
+    pytest.fail(f"(loading, notice) in seconds: {runs}")

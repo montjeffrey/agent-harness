@@ -56,8 +56,7 @@ def table(monkeypatch: pytest.MonkeyPatch) -> dict:
         return mapping
 
     fakes = {
-        "process_names": lambda: {pid: row[0] for pid, row in rows.items()},
-        "children_map": children,
+        "process_table": lambda: ({pid: row[0] for pid, row in rows.items()}, children()),
         "process_identity": identity,
         "command_line": lambda pid: rows[pid][4],
         "private_bytes": lambda pid: None if rows[pid][3] is None else rows[pid][3] * MB,
@@ -114,8 +113,8 @@ def test_one_snapshot_of_the_process_table_serves_every_session(
 ) -> None:
     # A snapshot is the slow part of a run, so it must not grow with the sessions.
     taken = []
-    snapshot = procinfo.children_map
-    monkeypatch.setattr(procinfo, "children_map", lambda: taken.append(1) or snapshot())
+    snapshot = procinfo.process_table
+    monkeypatch.setattr(procinfo, "process_table", lambda: taken.append(1) or snapshot())
     assert len(json.loads(run(capsys, "--json")[1])["sessions"]) == 2
     assert len(taken) == 1
 
@@ -254,11 +253,33 @@ def test_no_sessions_and_unknown_headroom(
     assert data["sessions"] == [] and data["headroom_bytes"] is None
 
 
-@pytest.mark.parametrize("broken", ["process_names", "children_map"])
-def test_no_process_table_exits_1(
-    table: dict, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], broken: str
+def test_low_memory_notice_counts_open_sessions(
+    table: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(procinfo, broken, lambda: {})
+    monkeypatch.setattr(procinfo, "total_memory_bytes", lambda: 16 * GB)
+    monkeypatch.setattr(procinfo, "headroom_bytes", lambda: 2 * GB)
+    # 200, 301 and 400, which is open even though its memory cannot be read.
+    notice = footprint.low_memory_notice()
+    assert "headroom 2.0 GB, open agent sessions: 3" in notice
+    monkeypatch.setattr(procinfo, "process_table", lambda: ({}, {}))
+    notice = footprint.low_memory_notice()
+    assert "headroom 2.0 GB" in notice and "sessions:" not in notice
+
+
+def test_low_memory_notice_reads_nothing_more_when_headroom_is_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(procinfo, "headroom_bytes", lambda: None)
+    # On macOS this starts `sysctl`, and there headroom is never known.
+    monkeypatch.setattr(procinfo, "total_memory_bytes", lambda: pytest.fail("not needed"))
+    assert footprint.low_memory_notice() == ""
+
+
+@pytest.mark.parametrize("found", [({}, {1: [2]}), ({1: "claude"}, {})], ids=["no names", "no parents"])
+def test_no_process_table_exits_1(
+    table: dict, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], found: tuple
+) -> None:
+    monkeypatch.setattr(procinfo, "process_table", lambda: found)
     code, out, err = run(capsys)
     assert (code, out) == (1, "")
     assert len(err.splitlines()) == 1
