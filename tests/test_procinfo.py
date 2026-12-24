@@ -359,3 +359,142 @@ def test_exited_child_has_no_identity() -> None:
     # but has exited; it must not be reported as a live identity.
     assert procinfo.process_identity(proc.pid) is None
     assert procinfo.working_set_bytes(proc.pid) is None
+
+
+# -- names, private bytes, command line, headroom -----------------------------
+
+GB = 1024 * MB
+
+
+def test_private_bytes_of_current_process_and_dead_pid(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    size = procinfo.private_bytes(os.getpid())
+    assert size is not None and size > MB
+    assert procinfo.private_bytes(MISSING_PID) is None
+    assert procinfo.private_bytes(0) is None
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize(
+    ("platform", "measure"),
+    [("win32", "private"), ("linux", "private"), ("darwin", "resident"), ("other", None)],
+)
+def test_private_bytes_measure_says_what_is_counted(
+    monkeypatch: pytest.MonkeyPatch, platform: str, measure: str | None
+) -> None:
+    monkeypatch.setattr(procinfo, "_platform", lambda: platform)
+    assert procinfo.private_bytes_measure() == measure
+
+
+def test_private_bytes_on_linux_adds_swap(monkeypatch: pytest.MonkeyPatch) -> None:
+    status = ["RssAnon:\t  100 kB\nVmSwap:\t   20 kB\n", "VmSwap:\t 20 kB\n"]
+    monkeypatch.setattr(procinfo, "_platform", lambda: "linux")
+    monkeypatch.setattr(procinfo, "_read_text", lambda path: status.pop(0))
+    assert procinfo.private_bytes(5) == 120 * 1024
+    assert procinfo.private_bytes(5) is None  # no RssAnon: unknown, not swap alone
+
+
+def test_process_names_has_this_interpreter() -> None:
+    name = procinfo.process_names()[os.getpid()]
+    assert name.startswith("python") and not name.endswith(".exe")
+
+
+def test_command_line_of_a_child_is_parsed() -> None:
+    # `ps` on macOS joins arguments with spaces and may escape non-ASCII.
+    extra = ["plain"] if sys.platform == "darwin" else ['two words "quoted"', "caf\u00e9"]
+    proc = subprocess.Popen([sys.executable, "-c", SLEEPER, *extra])
+    try:
+        args = procinfo.command_line(proc.pid)
+        assert args is not None and args[-len(extra) :] == extra
+    finally:
+        proc.kill()  # this test's own child
+        proc.wait(timeout=10)
+    assert procinfo.command_line(proc.pid) is None
+    assert procinfo.command_line(0) is None
+
+
+def test_command_line_failure_never_quotes_the_line(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fail(pid: int) -> list[str]:
+        raise ValueError("--api-key=sk-test-not-a-real-key")
+
+    monkeypatch.setattr(procinfo, "_platform", lambda: "linux")
+    monkeypatch.setattr(procinfo, "_linux_command_line", fail)
+    assert procinfo.command_line(5) is None
+    err = capsys.readouterr().err
+    assert "ValueError" in err and "sk-test" not in err
+
+
+def test_command_line_on_macos_keeps_an_executable_path_with_spaces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    program = "/Users/a/My Projects/.venv/bin/python"
+    line = program + " -m harness.mcp_server\n"
+    monkeypatch.setattr(procinfo, "_platform", lambda: "darwin")
+    monkeypatch.setattr(
+        procinfo, "_run", lambda args: program + "\n" if "comm=" in args else line
+    )
+    assert procinfo.command_line(5) == [program, "-m", "harness.mcp_server"]
+
+
+def _growth(files: list[tuple[str, int, int]], free: int) -> int | None:
+    sized = [(name, now * GB, top * GB) for name, now, top in files]
+    return procinfo._page_file_growth(sized, lambda drive: free * GB)
+
+
+C_FILE, D_FILE = "\\??\\C:\\pagefile.sys", "\\??\\D:\\pagefile.sys"
+
+
+def test_headroom_growth_of_page_files() -> None:
+    assert _growth([(C_FILE, 4, 16)], free=100) == 12 * GB
+    assert _growth([(C_FILE, 4, 16)], free=5) == 5 * GB
+    # Two files on one drive share its free space; another drive has its own.
+    two = [(C_FILE, 4, 16), (C_FILE.replace("pagefile", "second"), 1, 9)]
+    assert _growth(two, free=15) == 15 * GB
+    assert _growth([(C_FILE, 4, 16), (D_FILE, 4, 16)], free=15) == 24 * GB
+    assert _growth([], free=100) == 0
+
+
+def test_headroom_growth_is_unknown_for_odd_records() -> None:
+    assert _growth([(C_FILE, 16, 4)], free=100) is None  # maximum below current
+    assert _growth([("\\Device\\pagefile.sys", 4, 16)], free=100) is None
+
+
+def test_headroom_on_windows_adds_growth_to_free_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    status = type("Status", (), {"ullAvailPageFile": 3 * GB})()
+    monkeypatch.setattr(procinfo, "_platform", lambda: "win32")
+    monkeypatch.setattr(procinfo, "_win_memory_status", lambda: status)
+    monkeypatch.setattr(procinfo, "_win_page_files", lambda: [(C_FILE, 4 * GB, 16 * GB)])
+    monkeypatch.setattr(procinfo, "_disk_free", lambda drive: 100 * GB)
+    assert procinfo.free_commit_bytes() == 3 * GB
+    assert procinfo.headroom_bytes() == 15 * GB
+
+    def refused() -> list[tuple[str, int, int]]:
+        raise OSError("NtQuerySystemInformation failed")
+
+    monkeypatch.setattr(procinfo, "_win_page_files", refused)
+    assert procinfo.headroom_bytes() is None
+
+
+def test_headroom_on_linux_and_elsewhere(monkeypatch: pytest.MonkeyPatch) -> None:
+    meminfo = "MemAvailable:   2048 kB\nSwapFree:   1024 kB\n"
+    monkeypatch.setattr(procinfo, "_platform", lambda: "linux")
+    monkeypatch.setattr(procinfo, "_read_text", lambda path: meminfo)
+    assert procinfo.headroom_bytes() == 3072 * 1024
+    assert procinfo.free_commit_bytes() is None
+    meminfo = "MemAvailable:   2048 kB\n"
+    assert procinfo.headroom_bytes() is None
+    monkeypatch.setattr(procinfo, "_platform", lambda: "darwin")
+    assert procinfo.headroom_bytes() is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="live Windows headroom")
+def test_headroom_live_is_at_least_free_commit() -> None:
+    free = procinfo.free_commit_bytes()
+    headroom = procinfo.headroom_bytes()
+    assert free is not None
+    assert headroom is None or headroom >= free - 256 * MB
