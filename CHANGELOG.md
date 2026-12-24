@@ -184,6 +184,16 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 
 ### Fixed
 
+- The code graph is no longer reported as having "uncommitted changes" because
+  of untracked files it already holds. graphify scans the files on disk, not
+  git's index, and records each one in `graphify-out/manifest.json`. An
+  untracked file no longer counts when that record has it with the same
+  modification time, parsed, and last changed more than two hours before it was
+  recorded, so an edit made while a background build ran is not mistaken for a
+  scanned one. A document whose model-written nodes are older than its text counts too,
+  as do any other untracked file and every change to a tracked file. Older
+  graphify versions do not record when they scanned a file; with those, every
+  untracked file still counts.
 - Graph lookups of SQL tables. A SQL file that uses a table it does not create
   gives graphify a second node for it with no source file, so
   `graph_callers orders` was ambiguous and `graph_find` listed rows without a
