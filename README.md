@@ -576,7 +576,12 @@ tree MB.
 server, the gate (with the servers it started), other MCP servers, and other
 child processes. An MCP server is recognised by the name of its package or
 script; one without `mcp` in that name counts as other. The command works
-without the gate. Sample output, made-up numbers:
+without the gate.
+
+An agent started by another session gets its own row once it runs MCP servers;
+until then it counts as `other` in the outer session. Codex services that wait
+for work from an app, such as `codex app-server`, are listed only while they run
+MCP servers. Sample output, made-up numbers:
 
 ```
 client       pid   client  harness     gate  servers    other    total  (private MB)
