@@ -427,7 +427,7 @@ stdio, so Claude Code (and, with manual setup, other MCP-capable clients)
 can call them directly instead of shelling out.
 
 ```bash
-pip install -e ".[mcp]"                       # installs the optional `mcp` SDK
+pip install -e .                              # the server needs no extra packages
 python install.py /path/to/your/project --mcp # registers .mcp.json (Claude Code)
 ```
 
@@ -480,7 +480,8 @@ Every agent session starts its own copy of every MCP server registered for
 it, and keeps it running whether or not a tool is ever called. With many
 sessions open, browser and file-system servers (and their `npx` wrappers)
 hold gigabytes of RAM while idle. `agent-harness-gate` is one small stdio MCP
-server that stands in for them:
+server that stands in for them. It needs the `mcp` SDK, which the `[mcp]` extra
+installs; the harness's own server does not.
 
 - **asleep by default** -- tools are advertised from a cached manifest, so
   listing them starts nothing;

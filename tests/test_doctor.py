@@ -139,10 +139,11 @@ def test_check_mcp_passes_when_sdk_importable(monkeypatch) -> None:
     assert result.level == "PASS"
 
 
-def test_check_mcp_warns_when_sdk_missing(monkeypatch) -> None:
+def test_check_mcp_names_the_gate_when_sdk_missing(monkeypatch) -> None:
     monkeypatch.setattr(doctor.importlib.util, "find_spec", lambda name: None)
     result = doctor.check_mcp()
-    assert result.level == "WARN"
+    assert result.level == "INFO"
+    assert "only agent-harness-gate needs it" in result.detail
     assert 'python -m pip install -e ".[mcp]"' in result.detail
 
 

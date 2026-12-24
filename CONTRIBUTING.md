@@ -19,7 +19,7 @@ These are the commands the CI `test` job runs:
 python -m pip install --upgrade pip
 python -m pip install -e ".[dev]"
 python -m pip install build setuptools wheel
-python -m pytest tests/ -q
+python -m pytest tests/ -q -rs
 python -m build
 ```
 
@@ -30,7 +30,8 @@ scripts, run the same smoke test (the steps are in `.github/workflows/ci.yml`).
 
 A second job, on Windows with Python 3.14, installs `.[dev,mcp,semantic]` and
 runs `tests/test_mcp_stdio.py` and `tests/test_mcp_gate.py`, which drive a real
-MCP server. The `test` job skips both files.
+MCP server. The `test` job skips the gate's tests and the server tests that need
+chromadb.
 
 ## Pull requests
 

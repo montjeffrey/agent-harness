@@ -11,18 +11,16 @@ flat 20 s per call; one live session hung for half an hour on it.
 The same git commands took 0.03 s in-process, from the CLI, and from a plain
 script launched with the same process-creation flags. Only a real server,
 driven over a real stdio pipe, shows the failure -- hence this file. The server
-now moves its protocol pipes to private handles before it serves; the tests
-below prove that this holds. `stdin=subprocess.DEVNULL` at every git call site
-is a second guard, tested in tests/test_graph_location.py and
-tests/test_work.py.
+now moves its protocol pipes to private handles before it serves, and reads
+them only between calls; the tests below prove that this holds.
+`stdin=subprocess.DEVNULL` at every git call site is a second guard, tested in
+tests/test_graph_location.py and tests/test_work.py.
 """
 
 from __future__ import annotations
 
-import asyncio
 import importlib.util
 import json
-import os
 import queue
 import re
 import shutil
@@ -34,11 +32,10 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip("mcp", reason="the optional `mcp` SDK is not installed")
-
 # Launch the server from this checkout so `-m harness.mcp_server` resolves to
 # the working tree rather than any installed copy.
 CHECKOUT_ROOT = Path(__file__).resolve().parent.parent
+SERVER = ["-m", "harness.mcp_server"]
 
 # The budget the tool must meet. With the fix a `memory_context` call over
 # stdio lands around 0.1 s; with the bug it is 20 s. Two seconds is far enough
@@ -115,69 +112,32 @@ def graph_repo(tmp_path: Path) -> Path:
     return repo
 
 
-async def _time_memory_context(repo: Path) -> tuple[float, float, str]:
-    """Drive a real server over stdio; return (first, second, text).
+def _timed(client: "_RawClient", tool: str, arguments: dict) -> tuple[float, str]:
+    start = time.monotonic()
+    text = client.call(tool, arguments, HARD_TIMEOUT_SECONDS)
+    return time.monotonic() - start, text
+
+
+def test_memory_context_over_stdio_returns_promptly(graph_repo: Path, tmp_path: Path) -> None:
+    """`memory_context` must not pay a git timeout per call.
+
+    With the inherited-stdin bug this took ~20 s (two 10 s git timeouts). The
+    assertion is a latency budget rather than an exact figure because the only
+    failure mode being guarded against is off by two orders of magnitude.
 
     Both calls are timed. The first is the one that catches an inherited-stdin
     regression, since it is the call that actually shells out to git. The
     second catches a regression in the server's health cache, which is what
     keeps a *burst* of tool calls from re-paying for those git subprocesses.
     """
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
-
-    params = StdioServerParameters(
-        command=sys.executable,
-        args=["-m", "harness.mcp_server"],
-        # Inherit the test environment: tests/conftest.py's `isolated_home`
-        # sets HOME/USERPROFILE, and the child must honour them so nothing is
-        # written into the developer's real ~/.agent-harness.
-        env=dict(os.environ),
-        cwd=str(CHECKOUT_ROOT),
-    )
-
-    async with stdio_client(params) as (read_stream, write_stream):
-        async with ClientSession(read_stream, write_stream) as session:
-            await session.initialize()
-
-            # Warm-up on a tool that touches no git: it pays the one-time
-            # lazy import of the harness.memory_* modules so that cost is not
-            # charged to the measurement below.
-            await session.call_tool("memory_status", {"project": str(repo)})
-
-            arguments = {"project": str(repo), "max_chars": 1000}
-
-            start = time.monotonic()
-            result = await session.call_tool("memory_context", arguments)
-            first = time.monotonic() - start
-
-            start = time.monotonic()
-            await session.call_tool("memory_context", arguments)
-            second = time.monotonic() - start
-
-            assert not getattr(result, "isError", False), result
-            text = "\n".join(
-                getattr(block, "text", "") for block in (result.content or [])
-            )
-            return first, second, text
-
-
-def test_memory_context_over_stdio_returns_promptly(graph_repo: Path) -> None:
-    """`memory_context` must not pay a git timeout per call.
-
-    Deliberately unmarked: `--strict-markers` is on and this repo registers no
-    custom markers, so a `slow` mark would be a collection error. It is the
-    slowest test in the suite (it spawns a real interpreter and MCP server),
-    at a few seconds -- worth it for the only coverage of a 20 s production
-    hang that no in-process test can see.
-
-    With the inherited-stdin bug this took ~20 s (two 10 s git timeouts). The
-    assertion is a latency budget rather than an exact figure because the only
-    failure mode being guarded against is off by two orders of magnitude.
-    """
-    first, second, text = asyncio.run(
-        asyncio.wait_for(_time_memory_context(graph_repo), HARD_TIMEOUT_SECONDS)
-    )
+    arguments = {"project": str(graph_repo), "max_chars": 1000}
+    with _RawClient(SERVER, tmp_path / "stderr") as client:
+        # Warm-up on a tool that touches no git: it pays the one-time lazy
+        # import of the harness.memory_* modules so that cost is not charged
+        # to the measurement below.
+        client.call("memory_status", {"project": str(graph_repo)})
+        first, text = _timed(client, "memory_context", arguments)
+        second, _ = _timed(client, "memory_context", arguments)
 
     assert text.strip(), "memory_context returned an empty packet"
     assert first < BUDGET_SECONDS, (
@@ -197,50 +157,15 @@ def test_memory_context_over_stdio_returns_promptly(graph_repo: Path) -> None:
 # --- the topic-scoped tools over the same transport -----------------------
 
 
-async def _time_topic_tools(repo: Path) -> dict[str, tuple[float, str]]:
-    """Drive `memory_context` with filters and `memory_search` across all
-    projects over real stdio; return `{tool: (seconds, text)}`.
-
-    `memory_search` with `projects="all"` is the call that reads the registry
+def test_filtered_context_and_cross_project_search_over_stdio(
+    graph_repo: Path, tmp_path: Path
+) -> None:
+    """`memory_search` with `projects="all"` is the call that reads the registry
     and, for each registered project, resolves a selector -- the path most
     likely to grow a lazy native import or a per-project subprocess. The
     isolated home has no registry, so the expected answer is the current
     project alone plus a note saying why.
     """
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
-
-    params = StdioServerParameters(
-        command=sys.executable,
-        args=["-m", "harness.mcp_server"],
-        env=dict(os.environ),
-        cwd=str(CHECKOUT_ROOT),
-    )
-    timings: dict[str, tuple[float, str]] = {}
-    async with stdio_client(params) as (read_stream, write_stream):
-        async with ClientSession(read_stream, write_stream) as session:
-            await session.initialize()
-            await session.call_tool("memory_status", {"project": str(repo)})
-            calls = {
-                "memory_context": {
-                    "project": str(repo), "max_chars": 1000, "query": "retry",
-                    "tags": "retry", "types": "decision",
-                },
-                "memory_search": {
-                    "project": str(repo), "query": "retry backoff", "projects": "all",
-                },
-            }
-            for tool, arguments in calls.items():
-                start = time.monotonic()
-                result = await session.call_tool(tool, arguments)
-                elapsed = time.monotonic() - start
-                assert not getattr(result, "isError", False), result
-                text = "\n".join(getattr(b, "text", "") for b in (result.content or []))
-                timings[tool] = (elapsed, text)
-    return timings
-
-
-def test_filtered_context_and_cross_project_search_over_stdio(graph_repo: Path) -> None:
     from harness import memory_store
 
     memory_store.init_project(graph_repo)
@@ -256,16 +181,21 @@ def test_filtered_context_and_cross_project_search_over_stdio(graph_repo: Path) 
         directory=memory_store.project_memory_dir(graph_repo),
     )
 
-    timings = asyncio.run(
-        asyncio.wait_for(_time_topic_tools(graph_repo), HARD_TIMEOUT_SECONDS)
-    )
+    project = str(graph_repo)
+    with _RawClient(SERVER, tmp_path / "stderr") as client:
+        client.call("memory_status", {"project": project})
+        context_seconds, context = _timed(client, "memory_context", {
+            "project": project, "max_chars": 1000, "query": "retry",
+            "tags": "retry", "types": "decision",
+        })
+        search_seconds, search = _timed(client, "memory_search", {
+            "project": project, "query": "retry backoff", "projects": "all",
+        })
 
-    context_seconds, context = timings["memory_context"]
     assert "exponential backoff" in context and "local JSONL" not in context
     assert "filters applied (tags: retry; types: decision); 1 entry excluded" in context
     assert context_seconds < BUDGET_SECONDS, f"filtered memory_context took {context_seconds:.2f}s"
 
-    search_seconds, search = timings["memory_search"]
     assert search.startswith("# Memory search: retry backoff")
     assert "exponential backoff" in search
     # `init_project` registered this repo alone in the isolated registry, so
@@ -287,20 +217,20 @@ build = mcp_server._build_server
 def build_with_probes():
     server = build()
 
-    @server.tool()
-    def git_version() -> str:
+    @server.tool("git_reads_stdin", "")
+    def git_reads_stdin() -> str:
         # No `stdin` argument on purpose: the child inherits the server's.
         return subprocess.run(
-            ["git", "--version"], capture_output=True, text=True, timeout=20
-        ).stdout
+            ["git", "hash-object", "--stdin"], capture_output=True, text=True, timeout=20
+        ).stdout.strip()
 
-    @server.tool()
+    @server.tool("stray_print", "")
     def stray_print() -> str:
         print("STRAY-PRINT")
         os.write(1, b"STRAY-FD")
         return "h\u00e9llo \u65e5\u672c \u03a9"
 
-    @server.tool()
+    @server.tool("private_bytes", "")
     def private_bytes() -> str:
         class Counters(ctypes.Structure):
             _fields_ = [("cb", ctypes.c_uint32), ("faults", ctypes.c_uint32)]
@@ -326,10 +256,7 @@ raise SystemExit(mcp_server.main([]))
 
 
 class _RawClient:
-    """Newline-delimited JSON-RPC on real pipes.
-
-    The SDK's client hides junk on the stream; this one keeps it.
-    """
+    """Newline-delimited JSON-RPC on real pipes; keeps any junk on the stream."""
 
     def __init__(self, args: list[str], stderr_path: Path) -> None:
         self.stderr_path = stderr_path
@@ -432,24 +359,30 @@ def _memory_project(root: Path) -> Path:
 
 def test_a_child_with_inherited_stdin_returns_promptly(tmp_path: Path) -> None:
     with _RawClient(["-c", PROBE], tmp_path / "stderr") as client:
-        start = time.monotonic()
-        assert client.call("git_version").startswith("git version")
-        assert time.monotonic() - start < 2.0
+        seconds, digest = _timed(client, "git_reads_stdin", {})
+    assert digest == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"  # of no bytes at all
+    assert seconds < 2.0
 
 
 def test_a_stray_print_never_reaches_the_client(tmp_path: Path) -> None:
     with _RawClient(["-c", PROBE], tmp_path / "stderr") as client:
         assert client.call("stray_print") == "h\u00e9llo \u65e5\u672c \u03a9"
+        errors = client.stderr_path.read_bytes()  # there at once, not only at exit
+        assert b"STRAY-PRINT" in errors and b"STRAY-FD" in errors
     # Checked after exit, when anything still buffered has been flushed.
     assert client.junk == []
-    errors = client.stderr_path.read_bytes()
-    assert b"STRAY-PRINT" in errors and b"STRAY-FD" in errors
 
 
-def test_idle_imports_nothing_semantic(tmp_path: Path) -> None:
-    _installed("chromadb", "numpy", "onnxruntime")
-    args = ["-X", "importtime", "-m", "harness.mcp_server"]
-    with _RawClient(args, tmp_path / "stderr") as client:
+def test_exits_on_eof_within_a_second(tmp_path: Path) -> None:
+    with _RawClient(SERVER, tmp_path / "stderr") as client:
+        start = time.monotonic()
+        client.proc.stdin.close()
+        assert client.proc.wait(timeout=5) == 0
+        assert time.monotonic() - start < 1.0
+
+
+def test_idle_imports_neither_the_sdk_nor_anything_semantic(tmp_path: Path) -> None:
+    with _RawClient(["-X", "importtime", *SERVER], tmp_path / "stderr") as client:
         client.request("tools/list", {})
     log = client.stderr_path.read_text(encoding="utf-8", errors="replace")
     imported = {
@@ -457,8 +390,8 @@ def test_idle_imports_nothing_semantic(tmp_path: Path) -> None:
         for line in log.splitlines()
         if line.startswith("import time:")
     }
-    assert "mcp" in imported
-    assert not imported & {"chromadb", "numpy", "onnxruntime"}
+    assert "harness" in imported
+    assert not imported & {"mcp", "pydantic", "chromadb", "numpy", "onnxruntime"}
 
 
 def test_native_import_inside_a_tool_call(tmp_path: Path) -> None:
@@ -468,7 +401,7 @@ def test_native_import_inside_a_tool_call(tmp_path: Path) -> None:
 
     project = _memory_project(tmp_path / "proj")
     memory_index.index_dir_for(memory_store.project_id_for(project)).mkdir(parents=True)
-    with _RawClient(["-m", "harness.mcp_server"], tmp_path / "stderr") as client:
+    with _RawClient(SERVER, tmp_path / "stderr") as client:
         packet = client.call(
             "memory_context", {"project": str(project), "query": "retry backoff"}
         )
@@ -501,4 +434,4 @@ def test_semantic_query_keeps_its_ranking_with_model_released(
     rankings = [re.findall(r"mem-\d{4}-\d{2}-\d{2}-\d+", p) for p in packets]
     assert rankings[0] and rankings[-1] == rankings[0]
     if memory is not None:
-        assert memory < 130 * 2**20, f"{memory / 2**20:.0f} MB after ten queries"
+        assert memory < 110 * 2**20, f"{memory / 2**20:.0f} MB after ten queries"

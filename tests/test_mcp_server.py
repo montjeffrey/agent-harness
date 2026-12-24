@@ -1,25 +1,19 @@
-"""Tests for harness.mcp_server: import-safety without the optional `mcp`
-SDK, tool dispatch against a synthetic graph, and error mapping.
+"""Tests for harness.mcp_server: tool dispatch against a synthetic graph, and
+error mapping.
 
-The `mcp` package is not assumed to be installed in the test environment --
-these tests prove `harness.mcp_server` is safe to import (and its dispatch
-logic exercisable) even when it is not.
+The protocol is tested in tests/test_mcp_protocol.py, and a real server
+process in tests/test_mcp_stdio.py.
 """
 
 from __future__ import annotations
 
-import ast
 from collections import OrderedDict
 import json
 import os
 import subprocess
-import sys
-import types
 from pathlib import Path
 
 import pytest
-
-MCP_SERVER_PATH = Path(__file__).resolve().parent.parent / "harness" / "mcp_server.py"
 
 
 @pytest.fixture()
@@ -61,36 +55,6 @@ def graph_file(tmp_path: Path) -> Path:
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps(graph), encoding="utf-8")
     return path
-
-
-def test_import_without_mcp_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`import harness.mcp_server` must succeed even when `mcp` is not
-    installed/importable -- module-level code must not touch the SDK."""
-    monkeypatch.setitem(sys.modules, "mcp", None)  # forces ImportError on `import mcp`
-    for mod in list(sys.modules):
-        if mod == "harness.mcp_server" or mod.startswith("harness.mcp_server."):
-            del sys.modules[mod]
-
-    import harness.mcp_server as mcp_server_reloaded  # noqa: F401 -- import is the assertion
-
-    assert hasattr(mcp_server_reloaded, "dispatch")
-
-
-def test_main_exits_cleanly_without_sdk(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    monkeypatch.setitem(sys.modules, "mcp", None)
-    from harness import mcp_server
-
-    exit_code = mcp_server.main([])
-    assert exit_code == 1
-    captured = capsys.readouterr()
-    assert 'python -m pip install -e ".[mcp]"' in captured.err
-
-
-def test_mcp_install_guidance_uses_the_local_checkout_extra() -> None:
-    """This source-only project must never direct users to unpublished PyPI extras."""
-    source = MCP_SERVER_PATH.read_text(encoding="utf-8")
-    assert 'python -m pip install -e ".[mcp]"' in source
-    assert "pip install agent-harness-kit[mcp]" not in source
 
 
 def test_dispatch_find_returns_joined_lines(graph_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -494,23 +458,6 @@ def test_dispatch_explicit_graph_override_is_not_cached(
     assert loads == 2
 
 
-def test_no_module_level_mcp_import() -> None:
-    """Static proof (via `ast`) that no top-level `import mcp` / `from mcp
-    import ...` exists in mcp_server.py -- the SDK import must live inside a
-    function (main/_build_server), never at module scope."""
-    tree = ast.parse(MCP_SERVER_PATH.read_text(encoding="utf-8"))
-    for node in tree.body:  # only top-level statements, not nested in functions
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert not alias.name.split(".")[0] == "mcp", (
-                    f"module-level 'import {alias.name}' found -- must be inside a function"
-                )
-        if isinstance(node, ast.ImportFrom):
-            assert node.module is None or not node.module.split(".")[0] == "mcp", (
-                f"module-level 'from {node.module} import ...' found -- must be inside a function"
-            )
-
-
 def test_parse_argv_extracts_graph_override(tmp_path: Path) -> None:
     from harness import mcp_server
 
@@ -523,19 +470,6 @@ def test_parse_argv_returns_none_without_graph_flag() -> None:
     from harness import mcp_server
 
     assert mcp_server._parse_argv([]) is None
-
-
-def test_module_importable_as_subprocess_without_mcp_installed() -> None:
-    """End-to-end proof, in a fresh interpreter, that `import harness.mcp_server`
-    does not require `mcp` to be installed (belt-and-suspenders alongside the
-    ast-based static check and the monkeypatched in-process test)."""
-    repo_root = MCP_SERVER_PATH.parent.parent
-    result = subprocess.run(
-        [sys.executable, "-c", "import harness.mcp_server; print('ok')"],
-        cwd=str(repo_root), capture_output=True, text=True, timeout=30, check=False,
-    )
-    assert result.returncode == 0, result.stderr
-    assert "ok" in result.stdout
 
 
 # --- graph-health cache ---------------------------------------------------
@@ -666,16 +600,12 @@ def test_main_pins_openblas_before_serving(monkeypatch):
     seen = []
 
     class FakeServer:
-        def run(self, transport):
+        def serve(self, reader, writer):
             seen.append(os.environ.get("OPENBLAS_NUM_THREADS"))
 
     monkeypatch.setattr(mcp_server, "_build_server", lambda: FakeServer())
     # The real one would redirect pytest's own standard streams.
-    monkeypatch.setattr(
-        mcp_server, "_claim_protocol_pipes", lambda: (sys.stdin, sys.stdout)
-    )
-    # CI installs no optional extras; without a stand-in, main() exits 1 early.
-    monkeypatch.setitem(sys.modules, "mcp", types.ModuleType("mcp"))
+    monkeypatch.setattr(mcp_server, "_claim_protocol_pipes", lambda: (None, None))
     assert mcp_server.main([]) == 0
     assert seen == ["1"]
 

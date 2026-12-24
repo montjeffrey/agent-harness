@@ -269,8 +269,7 @@ def served_tool_names() -> set[str] | None:
     source: `_build_server` iterates exactly these dicts to register tools, so
     their keys are the served surface by construction, and a table added for a
     future tool family is picked up without touching this function. Importing
-    the module is safe without the optional `mcp` SDK -- it is imported lazily
-    inside `main()`.
+    the module starts nothing; only `main()` serves.
     """
     try:
         import harness.mcp_server as mcp_server
@@ -572,20 +571,20 @@ def check_graphify() -> CheckResult:
 
 
 def check_mcp() -> CheckResult:
-    """PASS if the optional `mcp` Python SDK is importable (enables
-    `harness.mcp_server` / `agent-harness-mcp`), else WARN -- the harness
-    (and `--hooks`-based installs) work fine without it; only the MCP tool
-    surface is unavailable."""
+    """PASS if the optional `mcp` Python SDK is importable, else INFO -- only
+    `agent-harness-gate` needs it. The harness's own MCP server does not."""
     try:
         spec = importlib.util.find_spec("mcp")
     except (ImportError, ValueError):
         spec = None
     if spec is not None:
-        return CheckResult("PASS", "mcp sdk", "python module importable -- MCP server available")
+        return CheckResult(
+            "PASS", "mcp sdk", "python module importable -- agent-harness-gate available"
+        )
     return CheckResult(
-        "WARN", "mcp sdk",
-        "module not importable -- MCP tool server unavailable; from this checkout run "
-        '`python -m pip install -e ".[mcp]"`',
+        "INFO", "mcp sdk",
+        "module not importable -- only agent-harness-gate needs it; to use the gate, run "
+        '`python -m pip install -e ".[mcp]"` from this checkout',
     )
 
 
