@@ -91,9 +91,8 @@ if ($installed -match '(?m)^agent-harness\s') {
 }
 
 # `mcp` and `graph` are not optional here even though pyproject marks them as
-# extras. Step 5 registers the MCP server for every project on this machine,
-# and a registered server whose SDK is missing fails at connect time with an
-# import error rather than degrading; `graph` (graphifyy) is what makes
+# extras. `agent-harness-gate` cannot run without the `mcp` SDK (the harness's
+# own MCP server can), and `graph` (graphifyy) is what makes
 # `agent-harness-refresh` able to build a graph at all. Both are small. The
 # extras exist so a library consumer can skip them; a bootstrapped machine
 # always wants them. Only `semantic` is worth opting out of -- it is the one

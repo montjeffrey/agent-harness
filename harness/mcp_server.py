@@ -5,14 +5,9 @@ Usage:
     python -m harness.mcp_server [--graph PATH]
     agent-harness-mcp [--graph PATH]
 
-Requires the optional `mcp` Python SDK. From this checkout install it with:
-    python -m pip install -e ".[mcp]"
-
-Module-level code imports only the standard library plus
-`harness.graph_query` -- `import harness.mcp_server` never requires the `mcp`
-SDK to be installed. The SDK is imported lazily, inside `main()`, so
-`python -m harness.mcp_server` fails with a clear, actionable message when
-the optional dependency is absent instead of an opaque ImportError.
+Needs only the standard library: `harness.mcp_stdio` speaks the protocol. Every
+client session starts its own copy of this server, so a module that only some
+tool calls need is imported by the function that needs it.
 
 Tools (all thin wrappers around `harness.graph_query.query`):
     graph_find      -- where a symbol is defined, best match first
@@ -56,18 +51,16 @@ them as parameters.
 
 from __future__ import annotations
 
-import contextlib
 import functools
-import io
 import json
 import os
 import sys
 import time
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, BinaryIO, NamedTuple
 
-from harness import graph_query
+from harness import graph_query, mcp_stdio
 
 # id -> graph_query command name. Tool names are MCP-facing and don't have
 # to match the underlying CLI command 1:1 (e.g. "impact" already reads fine
@@ -301,7 +294,7 @@ def dispatch(tool_name: str, arguments: dict) -> str:
     graph.json discoverable) from `graph_query.query` are caught and their
     message returned as plain text, so a bad tool call surfaces as a normal
     tool result instead of crashing the server. Structured so tests can
-    exercise the dispatch logic without the `mcp` SDK installed.
+    exercise the dispatch logic without the protocol.
     """
     command = TOOL_TO_COMMAND.get(tool_name)
     if command is None:
@@ -623,10 +616,9 @@ def dispatch_memory(tool_name: str, arguments: dict) -> str:
     """Run one memory tool call and return plain text.
 
     Kept separate from `dispatch` (which is `(term, depth)`-shaped for graph
-    queries) and free of the `mcp` SDK, so tests exercise it without either
-    optional dependency installed. Expected failures are returned as text
-    rather than raised, matching `dispatch`: a bad call should read as a tool
-    result, not crash the server for the rest of the session.
+    queries). Expected failures are returned as text rather than raised,
+    matching `dispatch`: a bad call should read as a tool result, not crash
+    the server for the rest of the session.
     """
     from harness import memory_context, memory_curation, memory_index, memory_store
 
@@ -993,7 +985,7 @@ def _memory_search(root: Path, arguments: dict, loaded: Any) -> str:
 
 @_release_model
 def dispatch_work(tool_name: str, arguments: dict) -> str:
-    """Run one local task-workspace action without requiring the MCP SDK."""
+    """Run one local task-workspace action and return plain text."""
     from harness import work
 
     try:
@@ -1064,11 +1056,26 @@ def _parse_argv(argv: list[str]) -> Path | None:
     return graph_path
 
 
-def _build_server():
-    """Construct the FastMCP server and register all 21 tools.
+def _version() -> str:
+    """This copy's version, from pip's folder next to it or a checkout's `pyproject.toml`.
 
-    Imports the `mcp` SDK lazily -- only called from `main()`, never at
-    module import time.
+    `importlib.metadata` would cost every idle server 2 MB, and in a checkout it
+    names the installed copy, not this one.
+    """
+    root = Path(__file__).resolve().parent.parent
+    for folder in root.glob("agent_harness_kit-*.dist-info"):
+        return folder.name.removeprefix("agent_harness_kit-").removesuffix(".dist-info")
+    import tomllib
+
+    try:
+        project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        return project["version"]
+    except (OSError, ValueError, KeyError):
+        return "unknown"
+
+
+def _build_server() -> mcp_stdio.Server:
+    """Construct the server and register all 21 tools.
 
     Note what is absent: there is no `memory_review` / `memory_accept` tool.
     Review is the human gate that turns a proposal into authoritative
@@ -1076,9 +1083,7 @@ def _build_server():
     entries would collapse the one trust boundary the memory design is built
     around. Promotion stays on the CLI, in front of a person.
     """
-    from mcp.server.fastmcp import FastMCP
-
-    mcp_app = FastMCP("agent-harness", lifespan=_stray_output_to_stderr)
+    mcp_app = mcp_stdio.Server("agent-harness", _version())
 
     def _make_graph_tool(tool_name: str):
         def _tool(term: str, depth: int = 1, memory: str = "auto") -> str:
@@ -1089,12 +1094,10 @@ def _build_server():
         return _tool
 
     for name in TOOL_TO_COMMAND:
-        kwargs = {"meta": ALWAYS_LOAD_META} if name in ALWAYS_LOAD else {}
-        try:
-            register = mcp_app.tool(name=name, description=TOOL_DESCRIPTIONS[name], **kwargs)
-        except TypeError:  # an older mcp SDK without `meta`: the tool is just deferred
-            register = mcp_app.tool(name=name, description=TOOL_DESCRIPTIONS[name])
-        register(_make_graph_tool(name))
+        meta = ALWAYS_LOAD_META if name in ALWAYS_LOAD else None
+        mcp_app.tool(name=name, description=TOOL_DESCRIPTIONS[name], meta=meta)(
+            _make_graph_tool(name)
+        )
 
     def memory_context(
         query: str = "",
@@ -1281,14 +1284,13 @@ def _cap_native_thread_pools() -> None:
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 
-def _claim_protocol_pipes() -> tuple[io.TextIOWrapper, io.TextIOWrapper]:
+def _claim_protocol_pipes() -> tuple[BinaryIO, BinaryIO]:
     """Move the JSON-RPC pipes to private handles that nothing else can touch.
 
-    On Windows, while a read is pending on the standard-input pipe (the SDK
-    always has one), other code that touches that handle blocks until the read
-    ends: native libraries that look at the standard handles as they load, and
-    child processes that inherit it. So descriptor 0 becomes the null device,
-    descriptor 1 standard error, and only the returned streams reach the client.
+    A child process inherits descriptors 0 and 1 and could swallow requests or
+    write between answers, and so could a stray `print`. So descriptor 0 becomes
+    the null device, descriptor 1 standard error, and only the returned streams
+    reach the client.
     """
     stdin_fd, stdout_fd = os.dup(0), os.dup(1)
     # Python documents a duplicate of a standard stream as inheritable on Windows.
@@ -1298,25 +1300,8 @@ def _claim_protocol_pipes() -> tuple[io.TextIOWrapper, io.TextIOWrapper]:
     os.dup2(null_fd, 0)
     os.dup2(null_fd if sys.stderr is None else 2, 1)
     os.close(null_fd)
-    return (
-        io.TextIOWrapper(os.fdopen(stdin_fd, "rb"), encoding="utf-8", errors="replace"),
-        io.TextIOWrapper(os.fdopen(stdout_fd, "wb"), encoding="utf-8"),
-    )
-
-
-# mcp 1.2.0, the oldest supported, silently ignores `lifespan`: there a stray
-# print still reaches the client, and nothing else changes.
-@contextlib.asynccontextmanager
-async def _stray_output_to_stderr(_server: Any):
-    """Point `sys.stdin`/`sys.stdout` away from the pipes while serving."""
-    # The SDK has its streams by now. `served` also keeps the pipes open:
-    # Python closes one when its last wrapper goes.
-    served = sys.stdin, sys.stdout
-    sys.stdin, sys.stdout = sys.__stdin__, sys.stderr
-    try:
-        yield {}
-    finally:
-        sys.stdin, sys.stdout = served
+    sys.stdout = sys.stderr  # the old one leads there too, but holds output back
+    return os.fdopen(stdin_fd, "rb"), os.fdopen(stdout_fd, "wb")
 
 
 USAGE = (
@@ -1335,27 +1320,13 @@ def main(argv: list[str] | None = None) -> int:
 
     args = sys.argv[1:] if argv is None else argv
     if any(a in ("-h", "--help") for a in args):
-        # Before the mcp import and before serving: --help must not start a
-        # stdio server that waits on stdin forever.
+        # Before serving: --help must not start a stdio server that waits on
+        # stdin forever.
         print(USAGE, end="")
         return 0
     _GRAPH_OVERRIDE = _parse_argv(args)
-
-    try:
-        import mcp  # noqa: F401
-    except ImportError:
-        print(
-            "harness.mcp_server requires the optional 'mcp' Python SDK.\n"
-            'from this checkout install with: python -m pip install -e ".[mcp]"',
-            file=sys.stderr,
-        )
-        return 1
-
     _cap_native_thread_pools()
-
-    server = _build_server()
-    sys.stdin, sys.stdout = _claim_protocol_pipes()
-    server.run(transport="stdio")
+    _build_server().serve(*_claim_protocol_pipes())
     return 0
 
 

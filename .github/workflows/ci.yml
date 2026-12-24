@@ -31,7 +31,7 @@ jobs:
           python -m pip install build setuptools wheel
 
       - name: Run full test suite
-        run: python -m pytest tests/ -q
+        run: python -m pytest tests/ -q -rs
 
       - name: Build wheel and sdist
         run: python -m build
@@ -60,8 +60,8 @@ jobs:
           "$INSTALL_CMD" /tmp/agent-harness-smoke-install-target --skip-checks
           grep -q "agent-harness:start" /tmp/agent-harness-smoke-install-target/AGENTS.md
 
-  # The `test` job installs only `.[dev]`, so the files that drive a real
-  # server over stdio are skipped there. Semantic queries are not covered here
+  # The `test` job installs only `.[dev]`, so it skips the gate's tests and the
+  # server tests that need chromadb. Semantic queries are not covered here
   # either: the test that makes one skips, because no embedding model is cached.
   mcp-stdio:
     name: mcp over stdio (windows-latest, py3.14)
