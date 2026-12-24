@@ -132,6 +132,22 @@ def test_find_repo_root_returns_none_with_no_git_marker(tmp_path: Path) -> None:
     assert graph_location.find_repo_root(empty_dir, stop_at=tmp_path) is None
 
 
+def test_find_repo_root_stop_at_caps_inclusively(tmp_path: Path) -> None:
+    """`stop_at` is examined but nothing above it is, and the default still
+    walks past it. Pinning both halves means the no-marker tests above cannot
+    pass merely because the walk stopped early for the wrong reason."""
+    _make_git_marker(tmp_path)
+    start = tmp_path / "a" / "b"
+    start.mkdir(parents=True)
+
+    # cap below the marker: the walk stops without ever seeing it
+    assert graph_location.find_repo_root(start, stop_at=tmp_path / "a") is None
+    # cap AT the marker: inclusive, so it is found
+    assert graph_location.find_repo_root(start, stop_at=tmp_path) == tmp_path
+    # no cap: the default walk is unbounded and finds it
+    assert graph_location.find_repo_root(start) == tmp_path
+
+
 # --- health reporting -------------------------------------------------
 
 
@@ -270,11 +286,20 @@ def test_only_the_graph_dirs_own_output_is_ignored_not_any_graphify_out(
     assert graph_location.report_health(graph, tmp_path) == GraphHealth.DIRTY
 
 
-def test_report_health_unknown_when_git_state_cannot_be_determined(tmp_path: Path) -> None:
+def test_report_health_unknown_when_git_state_cannot_be_determined(
+    tmp_path: Path, monkeypatch
+) -> None:
     """HIGH-1 regression guard: a REAL non-git tmp_path (no `.git` anywhere,
     `git status`/`git rev-parse` will both fail) with a valid graph present
     must never be silently reported FRESH. No monkeypatching of the git
-    helpers here -- this exercises the real subprocess path."""
+    helpers here -- this exercises the real subprocess path.
+
+    `GIT_CEILING_DIRECTORIES` is git's own equivalent of `stop_at`: git walks
+    up from `cwd` looking for a repository, so when the temp dir sits below a
+    real repo (a home dotfiles checkout, say) git reports that repo's status
+    and this test sees DIRTY. Git ignores a ceiling equal to `cwd`, so the
+    ceiling is set one level above `tmp_path`."""
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
     graph = _write_graph(tmp_path, built_at="a" * 40)
     health = graph_location.report_health(graph, tmp_path)
     assert health != GraphHealth.FRESH
