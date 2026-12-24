@@ -37,8 +37,12 @@ dev = [
 mcp = [
   "mcp>=1.2.0,<2.0.0",
 ]
+# chromadb's default embedder calls `Tokenizer.enable_truncation`. tokenizers
+# 1.0.0 removed it, and chromadb sets no upper limit (1.5.9, its newest release
+# on 2026-12-24). Drop the cap once chromadb works with tokenizers 1.
 semantic = [
   "chromadb>=0.5",
+  "tokenizers<1",
 ]
 # Note the doubled `y`: the distribution on PyPI is `graphifyy`, the import
 # name is `graphify`. Declared as an extra so this is installable in one step
