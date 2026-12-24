@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -401,6 +402,12 @@ def test_process_names_has_this_interpreter() -> None:
     assert name.startswith("python") and not name.endswith(".exe")
 
 
+def test_process_table_agrees_with_the_single_probes(sleeper: subprocess.Popen) -> None:
+    names, children = procinfo.process_table()
+    assert names[os.getpid()] == procinfo.process_names()[os.getpid()]
+    assert sleeper.pid in children[os.getpid()]
+
+
 def test_command_line_of_a_child_is_parsed() -> None:
     # `ps` on macOS joins arguments with spaces and may escape non-ASCII.
     extra = ["plain"] if sys.platform == "darwin" else ['two words "quoted"', "caf\u00e9"]
@@ -465,6 +472,12 @@ def test_headroom_growth_of_page_files() -> None:
 def test_headroom_growth_is_unknown_for_odd_records() -> None:
     assert _growth([(C_FILE, 16, 4)], free=100) is None  # maximum below current
     assert _growth([("\\Device\\pagefile.sys", 4, 16)], free=100) is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows API")
+def test_headroom_reads_the_real_free_disk_space() -> None:
+    drive = os.environ["SystemDrive"] + "\\"
+    assert procinfo._disk_free(drive) == pytest.approx(shutil.disk_usage(drive).free, rel=0.05)
 
 
 def test_headroom_on_windows_adds_growth_to_free_commit(

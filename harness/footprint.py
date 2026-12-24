@@ -16,7 +16,7 @@ import sys
 from collections.abc import Callable
 from typing import Any
 
-from harness import memory_claims, procinfo
+from harness import gate_accounting, memory_claims, procinfo
 
 _ROLES = ("client", "harness_server", "gate", "other_servers", "other")
 # role -> (module `python -m` runs, console script name)
@@ -206,8 +206,7 @@ def _session_trees(
 
 def _sessions() -> list[dict[str, Any]] | None:
     """One row per agent session; None when the process table cannot be read."""
-    names = procinfo.process_names()
-    children = procinfo.children_map()
+    names, children = procinfo.process_table()
     if not names or not children:
         return None
     parents = {child: pid for pid, kids in children.items() for child in kids}
@@ -245,6 +244,24 @@ def _sessions() -> list[dict[str, Any]] | None:
 
 def _gigabytes(value: int | None) -> str:
     return "unknown" if value is None else f"{value / 1024**3:.1f} GB"
+
+
+def low_memory_notice() -> str:
+    """One line for an agent when this machine is low on memory, else ""."""
+    headroom = procinfo.headroom_bytes()
+    if headroom is None:
+        return ""
+    if headroom >= gate_accounting.tier_for(procinfo.total_memory_bytes()).low_watermark_bytes:
+        return ""
+    count = ""
+    names, children = procinfo.process_table()
+    if names and children:
+        argv = functools.lru_cache(maxsize=None)(procinfo.command_line)
+        count = f", open agent sessions: {len(_session_trees(names, children, argv))}"
+    return (
+        f"_agent-harness: memory is low on this machine (headroom {_gigabytes(headroom)}{count}). "
+        "Tell the user; `agent-harness-footprint` shows what each session holds._\n"
+    )
 
 
 def _text(report: dict[str, Any]) -> str:

@@ -23,6 +23,10 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
   session holds, by role (client, harness server, gate, other servers, other
   children), then free commit and headroom. `--json` gives the same data.
   Command lines are read to decide roles and are never printed or stored.
+- The Claude Code SessionStart hook says when the machine is low on memory: one
+  line with the headroom, the number of open agent sessions and the
+  `agent-harness-footprint` command. Low means below the gate's low watermark
+  for the machine's RAM, 3 GB on a 16 GB machine.
 - `harness.procinfo` can also read the name of every process, the private
   memory and the arguments of one process, and headroom: the memory that can
   still be allocated, counting swap or page file growth.

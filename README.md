@@ -598,6 +598,12 @@ plus what each page file may still grow, limited by free disk space. It is
 memory, not private memory, and a run is slower, because each reading starts
 `ps`.
 
+When a Claude Code session starts with headroom below the low watermark for the
+machine's RAM (3 GB on a 16 GB machine, see the table above), the SessionStart
+hook adds one line to its context: the headroom, how many agent sessions are
+open, and this command. It asks the agent to tell you. The line appears in every
+project, enrolled or not, but never where headroom is unknown.
+
 Command lines are read to decide the roles. They are never printed or stored,
 because they can hold tokens. `--json` prints the same data.
 
@@ -801,7 +807,7 @@ first sight, so a new repository is enrolled without being asked; and that
 same setup installs the memory protocol into `~/.claude/CLAUDE.md`, which is
 what tells an agent to retrieve before planning and to record what a later
 session would otherwise rediscover. Without `--workspace` a project never
-gets a store, the SessionStart hook stays silent, and every packet comes
+gets a store, the SessionStart hook adds no memory, and every packet comes
 back empty -- the usual reason this harness looks like it is doing nothing.
 Everything an agent records is still `proposed` until a human accepts it.
 

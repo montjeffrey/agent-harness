@@ -615,6 +615,17 @@ def navigation_hint(project_root: Path) -> str:
         return ""
 
 
+def low_memory_notice() -> str:
+    """One line when this machine is low on memory, in every project, enrolled or not."""
+    try:
+        _harness()
+        from harness import footprint
+
+        return footprint.low_memory_notice()
+    except Exception:  # noqa: BLE001 -- see rule 1 in the module docstring
+        return ""
+
+
 def start_daily_telemetry() -> bool:
     """Start the once-a-day background telemetry `collect`, if it is due.
 
@@ -669,7 +680,7 @@ def main(argv: list[str] | None = None) -> int:
                 pass
             record_handoff_start(root, session_id)
         start_daily_telemetry()
-        text = emit(root, session_id) + navigation_hint(root)
+        text = emit(root, session_id) + navigation_hint(root) + low_memory_notice()
         if text:
             sys.stdout.write(text)
     except Exception:  # noqa: BLE001 -- see rule 1 in the module docstring
