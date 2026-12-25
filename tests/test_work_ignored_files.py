@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -332,3 +333,262 @@ def test_an_interrupted_start_leaves_no_branch(
     assert _state(repo) == before
     assert len(_run(repo, "worktree", "list").splitlines()) == 1
     assert work.list_tasks(repo) == []
+
+
+# --- submodules -------------------------------------------------------------
+#
+# Git does not look for files of one's own in the folder of a submodule before
+# it replaces what stands there. Each layout below is one commit.
+
+SUBMODULE = "submodule "
+LAYOUTS: dict[str, dict[str, str]] = {
+    "nothing": {},
+    "file": {"lib": "text"},
+    "folder": {"lib/keep": "text"},
+    "folder with env": {"lib/env": "text"},
+    "folder with a file in": {"lib/in": "text"},
+    "folder with lib.py": {"lib/lib.py": "text"},
+    "folder with a folder lib.py": {"lib/lib.py/part": "text"},
+    "folder with in": {"lib/keep": "text", "lib/in": SUBMODULE + "in 1"},
+    "lib 1": {"lib": SUBMODULE + "lib 1"},
+    "lib 2": {"lib": SUBMODULE + "lib 2"},
+    "lib 1 with in": {"lib": SUBMODULE + "lib 3"},
+    "lib 1 with newer in": {"lib": SUBMODULE + "lib 4"},
+}
+LIBRARIES: dict[str, dict[str, dict[str, str]]] = {
+    "in": {"in 1": {"in.py": "text"}, "in 2": {"in.py": "text", "env": "text"}},
+    "lib": {
+        "lib 1": {"lib.py": "text"},
+        "lib 2": {"lib.py": "text", "env": "text"},
+        "lib 3": {"lib.py": "text", "in": SUBMODULE + "in 1"},
+        "lib 4": {"lib.py": "text", "in": SUBMODULE + "in 2"},
+    },
+}
+
+
+def _build(root: Path, layouts: dict[str, dict[str, str]], known: dict[str, tuple[Path, str]]) -> dict[str, tuple[Path, str]]:
+    """A repository with a commit for each layout: name -> (the repository, the commit)."""
+    root.mkdir()
+    _run(root, "init", "-q", "--initial-branch=main")
+    _run(root, "config", "user.name", "Test User")
+    _run(root, "config", "user.email", "test@example.test")
+    first = _commit(root, "initial", "app.py")
+    commits: dict[str, tuple[Path, str]] = {}
+    for name, layout in layouts.items():
+        modules = ""
+        for path, what in layout.items():
+            if what.startswith(SUBMODULE):
+                source, commit = known[what.removeprefix(SUBMODULE)]
+                _run(root, "update-index", "--add", "--cacheinfo", f"160000,{commit},{path}")
+                modules += f'[submodule "{source.name}"]\n\tpath = {path}\n\turl = {source.as_posix()}\n'
+            else:
+                _write(root, path, what)
+                _run(root, "add", "--", path)
+        if modules:
+            _write(root, ".gitmodules", modules)
+            _run(root, "add", ".gitmodules")
+        _run(root, "commit", "-q", "--allow-empty", "-m", name)
+        commits[name] = (root, _run(root, "rev-parse", "HEAD"))
+        _run(root, "branch", f"at-{name.replace(' ', '-')}")
+        _run(root, "reset", "-q", "--hard", first)
+        shutil.rmtree(root / "lib", ignore_errors=True)
+    return commits
+
+
+@pytest.fixture(scope="module")
+def layouts(tmp_path_factory: pytest.TempPathFactory) -> dict[str, tuple[Path, str]]:
+    root = tmp_path_factory.mktemp("layouts")
+    known = _build(root / "in", LIBRARIES["in"], {})
+    known |= _build(root / "lib", LIBRARIES["lib"], known)
+    commits = _build(root / "repo", LAYOUTS, known)
+    # Every submodule was used here before, so Git needs no download for a switch.
+    for name in ("folder with in", "lib 1 with in"):
+        _run(root / "repo", "checkout", "-q", "--detach", commits[name][1])
+        _run(root / "repo", "submodule", "update", "-q", "--init", "--recursive")
+        _run(root / "repo", "submodule", "deinit", "-q", "-f", "--all")
+        shutil.rmtree(root / "repo" / "lib")
+        _run(root / "repo", "reset", "-q", "--hard")
+    _run(root / "repo", "checkout", "-q", "main")
+    return commits
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "recurse", "own", "in_the_way"),
+    [
+        # A file or folder of the new commit where the submodule was.
+        ("lib 1", "file", False, "lib/env", "lib"),
+        ("lib 1", "file", False, "", None),
+        ("lib 1", "folder with env", False, "lib/env", "lib/env"),
+        ("lib 1", "folder with env", False, "lib/other", None),
+        ("lib 1", "folder with a file in", False, "lib/in/env", "lib/in"),
+        ("lib 1", "folder with a file in", False, "lib/other", None),
+        ("lib 1 with in", "file", False, "lib/in/env", "lib"),
+        ("lib 1 with in", "folder with a file in", True, "lib/in/env", "lib/in"),
+        ("folder with in", "file", False, "lib/in/env", "lib"),
+        ("folder with in", "file", False, "", None),
+        # A new submodule needs a folder where a file stands.
+        ("nothing", "lib 1", False, "lib", "lib"),
+        ("lib 1", "folder with in", False, "lib/in", "lib/in"),
+        # A file in the place of the submodule's folder.
+        ("lib 1", "folder", False, "lib", "lib"),
+        ("lib 1", "lib 2", False, "lib", "lib"),
+        ("lib 1", "nothing", False, "lib", None),
+        ("lib 1 with in", "file", False, "lib/in", "lib"),
+        ("lib 1 with in", "lib 1 with newer in", True, "lib/in", "lib/in"),
+        # What the submodule tracked is untracked to Git once the submodule is gone.
+        ("lib 1", "folder with lib.py", False, "", "lib/lib.py"),
+        ("lib 1", "folder with a folder lib.py", False, "", "lib/lib.py"),
+        # No submodule any more: its folder stays when it holds something.
+        ("lib 1", "nothing", False, "lib/env", None),
+        ("lib 1", "nothing", True, "lib/env", None),
+        # Another commit of the submodule: only submodule.recurse touches its files.
+        ("lib 1", "lib 2", False, "lib/env", None),
+        ("lib 1", "lib 2", True, "lib/env", "lib/env"),
+        ("lib 1", "lib 2", True, "lib/other", None),
+        ("lib 1 with in", "lib 1 with newer in", True, "lib/in/env", "lib/in/env"),
+        # A submodule that was not there.
+        ("nothing", "lib 1", False, "lib/lib.py", None),
+        ("nothing", "lib 1", True, "lib/lib.py", "lib"),
+        ("folder", "lib 1", True, "lib/lib.py", "lib"),
+        ("folder", "lib 1", True, "", None),
+        ("folder with in", "lib 1 with newer in", True, "lib/in/env", "lib"),
+    ],
+)
+def test_files_in_the_folder_of_a_submodule_are_kept(
+    layouts: dict[str, tuple[Path, str]], tmp_path: Path, old: str, new: str, recurse: bool, own: str, in_the_way: str | None
+) -> None:
+    repo = _at(layouts, old, tmp_path)
+    if own:
+        if (repo / own).is_dir():
+            shutil.rmtree(repo / own)
+        _write(repo, own, "mine\n")
+    # Neither this nor the same line in .gitmodules hides the change.
+    _run(repo, "config", "submodule.lib.ignore", "all")
+    _run(repo, "config", "submodule.recurse", str(recurse).lower())
+
+    task, choice = _start(repo, base=layouts[new][1])
+
+    if own:
+        assert (repo / own).read_text(encoding="utf-8") == "mine\n"
+    _expect(repo, task, choice, in_the_way)
+
+
+@pytest.mark.parametrize(
+    ("new", "recurse", "in_the_way"),
+    [
+        ("lib 1", False, None),
+        ("lib 1", True, "lib"),
+        ("file", False, "lib"),
+        ("folder", False, None),
+        ("folder with env", False, "lib/env"),
+    ],
+)
+def test_a_repository_in_the_checkout_is_kept(
+    layouts: dict[str, tuple[Path, str]], tmp_path: Path, new: str, recurse: bool, in_the_way: str | None
+) -> None:
+    repo = _at(layouts, "nothing", tmp_path)
+    mine = repo / "lib"
+    mine.mkdir()
+    _run(mine, "init", "-q")
+    _write(mine, "env", "mine\n")
+    _run(repo, "config", "submodule.recurse", str(recurse).lower())
+
+    task, choice = _start(repo, base=layouts[new][1])
+
+    assert (mine / "env").read_text(encoding="utf-8") == "mine\n" and (mine / ".git" / "HEAD").is_file()
+    _expect(repo, task, choice, in_the_way)
+
+
+def _expect(repo: Path, task: work.Task, choice: work.BaseChoice, in_the_way: str | None) -> None:
+    if in_the_way:
+        assert Path(task.worktree) != repo and choice.note.endswith(f"{IN_THE_WAY}: {in_the_way}")
+    else:
+        assert task.worktree == str(repo) and choice.note is None
+        assert _run(repo, "rev-parse", "HEAD") == task.base_sha
+
+
+def _at(layouts: dict[str, tuple[Path, str]], name: str, tmp_path: Path) -> Path:
+    """A clean checkout of the layout that ignores the names of the files put into it."""
+    repo = tmp_path / "repo"
+    shutil.copytree(layouts[name][0], repo, symlinks=True)
+    _run(repo, "checkout", "-q", "-B", "work", layouts[name][1])
+    _run(repo, "submodule", "update", "-q", "--init", "--recursive")
+    for head in (repo / ".git").rglob("HEAD"):
+        if (head.parent / "objects").is_dir():
+            _write(head.parent, "info/exclude", "env\nother\nlib.py\nin\n/lib\n")
+    memory_store.register_project(repo)
+    return repo
+
+
+@pytest.mark.parametrize(("new", "in_the_way"), [("file", "lib"), ("lib 2", None)])
+def test_the_history_in_the_folder_of_a_submodule_is_kept(
+    layouts: dict[str, tuple[Path, str]], tmp_path: Path, new: str, in_the_way: str | None
+) -> None:
+    repo = _at(layouts, "lib 1", tmp_path)
+    (repo / "lib" / ".git").unlink()
+    shutil.move(repo / ".git" / "modules" / "lib", repo / "lib" / ".git")
+    _run(repo, "config", "--file", str(repo / "lib" / ".git" / "config"), "--unset", "core.worktree")
+    _run(repo, "config", "submodule.recurse", "true")
+
+    task, choice = _start(repo, base=layouts[new][1])
+
+    # Under submodule.recurse Git may move it to the place where it keeps the others.
+    assert any((history / "HEAD").is_file() for history in (repo / "lib" / ".git", repo / ".git" / "modules" / "lib"))
+    _expect(repo, task, choice, in_the_way)
+
+
+@pytest.mark.parametrize("flag", ["--skip-worktree", "--assume-unchanged"])
+@pytest.mark.parametrize(
+    ("new", "stays", "in_the_way"),
+    [("file", True, "lib"), ("folder with lib.py", True, "lib/lib.py"), ("file", False, None), ("lib 2", True, None)],
+)
+def test_a_file_of_a_submodule_that_git_was_told_not_to_look_at_is_kept(
+    layouts: dict[str, tuple[Path, str]], tmp_path: Path, flag: str, new: str, stays: bool, in_the_way: str | None
+) -> None:
+    repo = _at(layouts, "lib 1", tmp_path)
+    mine = repo / "lib" / "lib.py"
+    _run(repo / "lib", "update-index", flag, "lib.py")
+    if stays:
+        mine.write_text("mine\n", encoding="utf-8")
+    else:
+        mine.unlink()
+
+    task, choice = _start(repo, base=layouts[new][1])
+
+    assert not stays or mine.read_text(encoding="utf-8") == "mine\n"
+    _expect(repo, task, choice, in_the_way)
+
+
+@pytest.mark.parametrize(
+    ("new", "own", "in_the_way"),
+    [
+        ("file", "env", "lib"),
+        ("file", "a link", "lib"),
+        ("file", "nothing", None),
+        ("file", "no folder", None),
+        ("lib 2", "env", None),
+    ],
+)
+def test_files_in_the_folder_of_a_submodule_that_is_not_checked_out_are_kept(
+    layouts: dict[str, tuple[Path, str]], tmp_path: Path, new: str, own: str, in_the_way: str | None
+) -> None:
+    repo = _at(layouts, "lib 1", tmp_path)
+    _run(repo, "submodule", "deinit", "-q", "-f", "lib")
+    _run(repo, "config", "submodule.recurse", "true")
+    _run(repo, "config", "submodule.lib.ignore", "all")
+    mine = repo / "lib" / own
+    if own == "env":
+        mine.write_text("mine\n", encoding="utf-8")
+    elif own == "a link":
+        try:
+            mine.symlink_to(tmp_path, target_is_directory=True)
+        except OSError:
+            pytest.skip("needs symbolic links")
+    elif own == "no folder":
+        (repo / "lib").rmdir()
+
+    task, choice = _start(repo, base=layouts[new][1])
+
+    if own in ("env", "a link"):
+        assert os.path.lexists(mine)
+    _expect(repo, task, choice, in_the_way)
