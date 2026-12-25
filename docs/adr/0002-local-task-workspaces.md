@@ -19,8 +19,9 @@ diffs.
 - Starting a task refuses overlap with active path claims, including two
   sessions using the same agent program.
 - Every task receives a branch. A clean, otherwise idle primary checkout is
-  switched to that branch; an active peer session or dirty checkout creates an
-  external worktree instead.
+  switched to that branch; an active peer session, a dirty checkout or a switch
+  that would replace a file Git does not track creates an external worktree
+  instead.
 - `work diff` compares against the recorded base SHA. `work finish` releases
   only the claim; it never rebase, merges, or removes Git artifacts.
 
