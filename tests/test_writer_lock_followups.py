@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -50,6 +52,35 @@ def test_a_write_lock_path_that_is_a_directory_fails_with_its_name(tmp_path: Pat
 
     with pytest.raises(OSError, match=r"memory write lock at .*\.write\.lock"):
         memory_store.append_entries([_discovery("x")], store, now=NOW)
+
+
+def test_a_lock_another_writer_keeps_ends_in_a_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(memory_store, "WRITE_LOCK_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(memory_store, "_try_os_lock", lambda _fd: False)
+    with pytest.raises(TimeoutError, match="another writer is holding it"):
+        memory_store.append_entries([_discovery("x")], tmp_path / "memory", now=NOW)
+
+
+@pytest.mark.parametrize("name", ["ENOLCK", "EOPNOTSUPP", "EIO"])
+def test_a_lock_that_cannot_work_is_named_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """Such as on a drive without system locks: waiting would not change the answer."""
+    fcntl = pytest.importorskip("fcntl")
+    number = getattr(errno, name)
+
+    def fail(*_args: object) -> None:
+        raise OSError(number, os.strerror(number))
+
+    monkeypatch.setattr(fcntl, "flock", fail)
+    monkeypatch.setattr(memory_store.time, "sleep", lambda _seconds: pytest.fail("waited"))
+    store = tmp_path / "memory"
+    message = f"cannot lock {store / '.write.lock'} ([Errno {number}] {os.strerror(number)}); "
+    with pytest.raises(OSError, match=re.escape(message)):
+        memory_store.append_entries([_discovery("x")], store, now=NOW)
+    assert not (store / "inbox.jsonl").exists()
 
 
 _HOLDER = chr(10).join([
