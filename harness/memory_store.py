@@ -168,15 +168,18 @@ class ExcludeResult:
         tracked   git already tracks files there; nothing done (graph only)
         present   the exclusion was already there; nothing written
         added     the exclusion line was appended
-        failed    the exclude file could not be read or written (see `note`)
+        failed    the exclude file could not be found, read or written (see
+                  `note`)
 
-    `path` is the exclude file consulted, or None for ``not-git`` and
-    ``tracked``.
+    `path` is the exclude file consulted, or None for ``not-git``,
+    ``tracked`` and a file that could not be found. `line` is the one that
+    was appended.
     """
 
     status: str
     path: Path | None = None
     note: str = ""
+    line: str = ""
 
     @property
     def changed(self) -> bool:
@@ -989,8 +992,25 @@ _GRAPH_EXCLUDE_COMMENT = (
 )
 
 
-def _git_stdout(directory: Path, *args: str) -> str | None:
+# Git sets these for its hooks and aliases, and people set them too. They name the repository,
+# or the index, that git answers about, whatever the folder it is asked about belongs to.
+_NAMES_A_REPOSITORY = frozenset({"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"})
+
+# The last one makes git read a pattern as a plain path.
+_NOT_FOR_GIT = _NAMES_A_REPOSITORY | {"GIT_LITERAL_PATHSPECS"}
+
+
+def _named_repository() -> dict[str, str]:
+    """The variables in the environment that name a repository for git, {} as
+    a rule. Where a checkout has no ``.git``, or one that names a folder of
+    another machine (a linked worktree in a container), they make git work."""
+    return {name: value for name, value in os.environ.items() if name in _NAMES_A_REPOSITORY}
+
+
+def _git_stdout(directory: Path, *args: str, **settings: str) -> str | None:
     """Run one fixed-shape git command; stdout on success, None otherwise.
+    `settings` are further environment variables for it. Without any, the
+    answer is about the repository around `directory`.
 
     ``stdin=DEVNULL`` matters: `init_project` also runs in the SessionStart
     hook, whose stdin is a live pipe. A git child that inherits it blocks until
@@ -1010,6 +1030,7 @@ def _git_stdout(directory: Path, *args: str) -> str | None:
             text=True,
             encoding="utf-8",
             errors="replace",
+            env={name: value for name, value in os.environ.items() if name not in _NOT_FOR_GIT} | settings,
             check=False,
             timeout=30,
         )
@@ -1027,40 +1048,68 @@ def git_common_dir(project_root: Path) -> Path | None:
     ``.git`` is a *file* in a linked worktree or a submodule, pointing at the
     real directory. ``info/exclude`` is read from the common directory, so a
     worktree's exclusion is written where every worktree of that repository
-    will honour it. Returns None when `project_root` has no ``.git`` entry at
-    all (the cheap common case) or git cannot resolve it.
+    will honour it. Returns None when neither `project_root` nor a folder
+    above it has a ``.git`` entry (no git process is started for that), or git
+    cannot resolve the one there is.
     """
-    root = Path(project_root)
-    if not (root / ".git").exists():
+    checkout = _enclosing_checkout(project_root)
+    if checkout is None:
         return None
-    out = _git_stdout(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    if not out:
-        return None
-    return Path(out).resolve()
+    query = ("rev-parse", "--git-common-dir")
+    out = _git_stdout(checkout, *query)
+    if not out and (checkout / ".git").is_dir():
+        # Git is missing, or refuses a repository of another user. A clone's own `.git` is the answer.
+        out = ".git"
+    if not out and (named := _named_repository()):
+        out = _git_stdout(checkout, *query, **named)
+    return (checkout / out).resolve() if out else None
 
 
-def _exclusion_present(text: str, line: str = EXCLUDE_LINE) -> bool:
-    """Whether some non-comment line of a git pattern file already covers
-    the directory `line` names, in any of the spellings git treats the same
-    way (with or without leading and trailing slashes)."""
-    name = line.strip().strip("/")
-    for raw in text.splitlines():
-        candidate = raw.strip()
-        if not candidate or candidate.startswith("#"):
-            continue
-        if candidate.lstrip("/").rstrip("/") == name:
-            return True
-    return False
+def _read_patterns(path: Path) -> str:
+    """The text of a git pattern file, "" when there is none. It is only
+    searched for a line, so bytes that are not UTF-8 are kept the way Python
+    keeps them in a file name. Line ends are kept too: a bare CR ends no line for git."""
+    return path.read_bytes().decode("utf-8", errors="surrogateescape") if path.is_file() else ""
+
+
+# Characters of a folder's name that mean something else in a pattern. A line end cannot be
+# written there at all, but `?` stands for any character.
+_PATTERN_ESCAPES = str.maketrans({"\\": "\\\\", "*": "\\*", "?": "\\?", "[": "\\[", "\n": "?"})
+
+
+def _place(project_root: Path, checkout: Path) -> str:
+    """Where a project sits in its checkout, as a git pattern names it: ""
+    for the top folder, else a path such as ``apps/web/``."""
+    path = Path(project_root).resolve().relative_to(checkout).as_posix()
+    return "" if path == "." else f"{path.translate(_PATTERN_ESCAPES)}/"
+
+
+def _exclusion_present(text: str, name: str, place: str) -> bool:
+    """Whether some line of a git pattern file already covers the directory
+    `name` of the project at `place` (see `_place`), in any of the spellings
+    git treats the same way (with or without a trailing slash). Of the blanks
+    around a pattern git drops only the spaces behind it.
+
+    A slash in front or in the middle ties a pattern to one place in the
+    repository, so such a line counts only when it is the project's."""
+    spellings = {name, f"{place}{name}", f"/{place}{name}"}
+    return any(raw.removesuffix("\r").rstrip(" ").removesuffix("/") in spellings for raw in text.split("\n"))
 
 
 def ensure_git_exclude(
     project_root: Path,
     line: str = EXCLUDE_LINE,
     comment: str = _EXCLUDE_COMMENT,
+    *,
+    everywhere: bool = True,
 ) -> ExcludeResult:
     """Make sure the repository around `project_root` ignores ``.agent-harness/``
     -- or, given `line` and `comment`, another directory the harness writes
     beside the project (enroll passes ``graphify-out/`` this way).
+
+    The one line covers every project in the repository. With `everywhere`
+    off, the line for a project below the top folder names that project's
+    directory alone.
 
     The line goes into the repository's private ``.git/info/exclude`` and
     never into ``.gitignore``: the exclusion itself must not surface as a
@@ -1070,26 +1119,75 @@ def ensure_git_exclude(
     gets ``not-git`` and nothing on disk changes.
 
     Never raises. Memory storage must exist even when the exclude file cannot
-    be written (read-only checkout, odd permissions); the failure is reported
-    in the result for the caller to surface as a note.
+    be written (read-only checkout, odd permissions) or git does not say where
+    it is; the failure is reported in the result for the caller to surface as
+    a note.
     """
+    checkout = _enclosing_checkout(project_root)
+    if checkout is None:
+        return ExcludeResult("not-git")
     git_dir = git_common_dir(project_root)
     if git_dir is None:
-        return ExcludeResult("not-git")
+        note = f"git gives no answer about the repository in {checkout}: `git status` there shows why"
+        return ExcludeResult("failed", note=note)
 
     exclude = git_dir / "info" / "exclude"
+    if not everywhere:
+        # A line for one place counts from git's top folder, and `core.worktree` can make that another one.
+        where = _git_stdout(Path(project_root), "rev-parse", "--is-inside-work-tree", "--show-cdup") or ""
+        inside, _, up = where.partition("\n")
+        if inside == "true":
+            checkout = (Path(project_root).resolve() / up).resolve()
+    place = _place(project_root, checkout)
     try:
-        existing = exclude.read_text(encoding="utf-8") if exclude.is_file() else ""
-        if _exclusion_present(existing, line):
+        existing = _read_patterns(exclude)
+        if _exclusion_present(existing, line.rstrip("/"), place):
             return ExcludeResult("present", exclude)
-        exclude.parent.mkdir(parents=True, exist_ok=True)
-        with exclude.open("a", encoding="utf-8") as fh:
+        exclude.parent.mkdir(exist_ok=True)  # and no more: git's own folder has to be there
+        if place and not everywhere:
+            line = f"/{place}{line}"
+        with exclude.open("a", encoding="utf-8", errors="surrogateescape") as fh:
             if existing and not existing.endswith("\n"):
                 fh.write("\n")
             fh.write(f"{comment}\n{line}\n")
-    except OSError as exc:
+    except (OSError, ValueError) as exc:  # ValueError: a folder's name that has no UTF-8 form
         return ExcludeResult("failed", exclude, f"could not update {exclude}: {exc}")
-    return ExcludeResult("added", exclude)
+    return ExcludeResult("added", exclude, line=line)
+
+
+def repair_git_exclude(project_root: Path) -> bool:
+    """Add the exclusion to a project that was enrolled without it; True when
+    the line was written.
+
+    `init_project` writes the line once. It is missing where a project was
+    enrolled in a subdirectory before those were covered, or before its
+    repository was created, and where the repository was cloned again since.
+
+    Runs each time the harness is used for a project, so the usual answer, the
+    line is there, must be cheap: in a clone it takes no git process. Nothing
+    is written for a store that is not trusted (`is_trusted_store`): one this
+    machine never enrolled, or one git tracks, which its readers report. Nor
+    where a link leads out of git's own folder, perhaps to a file that the
+    repository tracks. Never raises; see `ensure_git_exclude`.
+    """
+    root = Path(project_root)
+    checkout = _enclosing_checkout(root)
+    if checkout is None:
+        return False
+    # Only where `.git` is a file does git have to say what it points to.
+    git_dir = checkout / ".git" if (checkout / ".git").is_dir() else git_common_dir(root)
+    if git_dir is None:
+        return False
+    exclude = git_dir / "info" / "exclude"
+    try:
+        patterns = _read_patterns(exclude)
+    except OSError:
+        patterns = ""
+    if _exclusion_present(patterns, EXCLUDE_LINE.rstrip("/"), _place(root, checkout)):
+        return False
+    if not os.path.lexists(Path(os.path.realpath(exclude)).parent.parent / "HEAD"):
+        return False
+    return is_trusted_store(root) and ensure_git_exclude(root).changed
 
 
 def ensure_graph_git_exclude(project_root: Path) -> ExcludeResult:
@@ -1100,14 +1198,24 @@ def ensure_graph_git_exclude(project_root: Path) -> ExcludeResult:
     Returns ``tracked`` without writing when git already tracks anything
     under ``graphify-out/``: that project has chosen to commit its graph,
     and an exclude line would only hide newly added outputs from the people
-    reviewing them. Graph health never depends on this line --
-    `graph_location.git_is_dirty` ignores the directory either way.
+    reviewing them. Another project of the repository may have chosen that
+    too, so below the top folder the line names this project's graph alone.
+    Graph health never depends on this line -- `graph_location.git_is_dirty`
+    ignores the directory either way.
 
     Never raises; see `ensure_git_exclude`.
     """
-    if tracked_files(project_root, GRAPH_EXCLUDE_LINE.rstrip("/")):
+    name = GRAPH_EXCLUDE_LINE.rstrip("/")
+    # What counts is the repository that gets the line: the one around the project, if git reads it.
+    tracked = _listing_around(project_root, name)
+    if tracked is None:
+        tracked = inspect_tracked_files(project_root, name)
+    if tracked is None and _enclosing_checkout(project_root):
+        note = f"git does not say whether it tracks {GRAPH_EXCLUDE_LINE}: `git status` in the project shows why"
+        return ExcludeResult("failed", note=note)
+    if tracked:
         return ExcludeResult("tracked")
-    return ensure_git_exclude(project_root, GRAPH_EXCLUDE_LINE, _GRAPH_EXCLUDE_COMMENT)
+    return ensure_git_exclude(project_root, GRAPH_EXCLUDE_LINE, _GRAPH_EXCLUDE_COMMENT, everywhere=False)
 
 
 def tracked_memory_files(project_root: Path) -> tuple[str, ...]:
@@ -1124,23 +1232,47 @@ def tracked_memory_files(project_root: Path) -> tuple[str, ...]:
 
 def tracked_files(project_root: Path, relative_dir: str) -> tuple[str, ...]:
     """Paths under `relative_dir` (relative to `project_root`) that git
-    currently tracks or has staged; empty when none or not a repo."""
-    root = Path(project_root)
-    # `:(icase)`: a clone on a case-insensitive filesystem can ship
-    # `.AGENT-HARNESS/` and still be read as `.agent-harness/`; a literal
-    # pathspec would not list it. No `.git` pre-check either -- a project
-    # enrolled from a subdirectory has none of its own, and git finds the repo.
-    out = _git_stdout(root, "ls-files", "-z", "--", f":(icase){relative_dir}")
-    if not out:
-        return ()
-    return tuple(p for p in out.split("\0") if p)
+    currently tracks or has staged; empty when none, not a repo or no answer."""
+    return inspect_tracked_files(project_root, relative_dir) or ()
 
 
 def _inside_git_repository(directory: Path) -> bool:
     """Whether `directory` or one of its parents has a ``.git`` entry (a
     directory, or the file a linked worktree or submodule carries)."""
     current = Path(directory).resolve()
-    return any((candidate / ".git").exists() for candidate in (current, *current.parents))
+    return any(os.path.exists(candidate / ".git") for candidate in (current, *current.parents))
+
+
+def _enclosing_checkout(directory: Path) -> Path | None:
+    """The top folder of the checkout `directory` is in, else None. The search
+    is git's: a ``.git`` directory without a ``HEAD`` (which may be a link that
+    leads to no file) is passed over, and ``GIT_CEILING_DIRECTORIES`` ends it."""
+    current = Path(directory).resolve()
+    ceilings = os.environ.get("GIT_CEILING_DIRECTORIES", "").split(os.pathsep)
+    limits = {Path(os.path.realpath(ceiling)) for ceiling in ceilings if os.path.isabs(ceiling)}
+    for folder in (current, *current.parents):
+        if folder in limits and folder != current:
+            return None
+        if os.path.isfile(folder / ".git") or os.path.lexists(folder / ".git" / "HEAD"):
+            return folder
+    return None
+
+
+def _listing(project_root: Path, relative_dir: str, **settings: str) -> tuple[str, ...] | None:
+    """What git tracks under `relative_dir`, or None when it gives no answer."""
+    # `:(icase)`: a clone on a case-insensitive filesystem can ship
+    # `.AGENT-HARNESS/` and still be read as `.agent-harness/`; a literal
+    # pathspec would not list it.
+    out = _git_stdout(project_root, "ls-files", "-z", "--", f":(icase){relative_dir}", **settings)
+    return None if out is None else tuple(p for p in out.split("\0") if p)
+
+
+def _listing_around(project_root: Path, relative_dir: str) -> tuple[str, ...] | None:
+    """`_listing` of the repository around the project, past a limit someone set
+    for git's search or the edge of a file system. ``()`` outside every one."""
+    if not _inside_git_repository(project_root):
+        return ()
+    return _listing(project_root, relative_dir, GIT_CEILING_DIRECTORIES="", GIT_DISCOVERY_ACROSS_FILESYSTEM="1")
 
 
 def inspect_tracked_files(project_root: Path, relative_dir: str) -> tuple[str, ...] | None:
@@ -1149,11 +1281,14 @@ def inspect_tracked_files(project_root: Path, relative_dir: str) -> tuple[str, .
     Returns ``()`` when the project is outside any repository or git lists
     nothing, the tracked paths when it lists some, and None when the project
     is inside a repository and git gave no answer.
+
+    What any repository tracks came with it, so the question goes to the one
+    around the project, and also to one that the environment names. Inside a
+    checkout that one has to answer too: git works with it here.
     """
-    root = Path(project_root)
-    if not _inside_git_repository(root):
-        return ()
-    out = _git_stdout(root, "ls-files", "-z", "--", f":(icase){relative_dir}")
-    if out is None:
-        return None
-    return tuple(p for p in out.split("\0") if p)
+    around = _listing_around(project_root, relative_dir)
+    named = _named_repository()
+    if around or not named:
+        return around
+    also = _listing(project_root, relative_dir, **named)
+    return () if also is None and not _inside_git_repository(project_root) else also

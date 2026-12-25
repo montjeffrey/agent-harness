@@ -1,10 +1,9 @@
 """The working-store tier: ``<project>/.agent-harness/work/``, never committed.
 
-Memory already has two homes with two different lifetimes. Project memory
-(``.agent-harness/memory/``) is committed with the repository and is meant to
-outlive the machine it was written on. Machine memory
-(``~/.agent-harness/memory/``) is machine-local and shared across every
-enrolled project. Both are durable by design.
+Memory already has two homes. Project memory (``.agent-harness/memory/``)
+belongs to one project and is kept out of git too (ADR 0004). Machine memory
+(``~/.agent-harness/memory/``) is shared across every enrolled project. Both
+are machine-local and durable by design.
 
 Working stores are the third kind: per-project scratch that is useful while a
 piece of work is in flight and worthless afterwards -- retrieval eval sets,

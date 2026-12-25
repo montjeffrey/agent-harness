@@ -28,10 +28,11 @@ project's `.gitignore` for work state.
   `agent-harness-enroll`, `agent-harness-memory init`, and the SessionStart
   hook's auto-enrolment create project storage -- lists `.agent-harness/` in
   the repository's private `.git/info/exclude`. The write is idempotent, is
-  skipped silently outside a git repository, follows a `.git` *file* (linked
-  worktree, submodule) to the common git directory the way
-  `agent-harness-work` does, and never fails enrolment: an unwritable exclude
-  file is reported as a note.
+  skipped silently outside a git repository, finds the repository from any
+  folder inside it, follows a `.git` *file* (linked worktree, submodule) to
+  the common git directory the way `agent-harness-work` does, and never fails
+  enrolment: the two commands report an exclude file that cannot be found or
+  written as a note.
 - The harness never touches `.gitignore` for memory. `.git/info/exclude` is
   chosen precisely because it is not versioned: the exclusion protects
   every collaborator's view without becoming a diff in anyone's branch.
@@ -49,10 +50,13 @@ project's `.gitignore` for work state.
 - Memory never appears in `git status`, diffs, commits, or pull requests, and
   a project's memory on one machine is invisible to the same project cloned
   elsewhere. Moving memory between machines is an explicit operator action.
-- Re-running `agent-harness-enroll` repairs a project enrolled before this
-  rule existed by adding the missing exclusion; the two hand-written
-  `.gitignore` lines on this machine are now redundant and may be removed at
-  the owner's convenience.
+- A project enrolled without the exclusion (before this rule existed, in a
+  subdirectory before those were covered, before `git init`) gets it the next
+  time the harness runs there: at session start, on a memory tool call, on a
+  memory command, or by re-running `agent-harness-enroll`. In a clone that has
+  the line this check costs one file read and no git process. A store git
+  tracks is left alone, as above. The two hand-written `.gitignore` lines on
+  this machine are now redundant and may be removed at the owner's convenience.
 - ADR 0001's "memory is the durable source of truth" stands; its unstated
   assumption that the source of truth is versioned with the code does not.
   The design spec's "committed with the repository by default" paragraph is

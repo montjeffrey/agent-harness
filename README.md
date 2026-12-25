@@ -90,8 +90,9 @@ working memory.
 
 Memory **never enters git.** Enroll lists `.agent-harness/` in the
 repository's private `.git/info/exclude` — not in `.gitignore`, which would
-itself show up as a diff in other people's work. Re-running enroll adds the
-exclusion to a project enrolled before this rule existed. If git already
+itself show up as a diff in other people's work. The project can be any folder
+of the repository. One that was enrolled before this rule covered it gets the
+exclusion at its next session start or memory command. If git already
 tracks the directory, enroll prints the `git rm -r --cached .agent-harness`
 command and leaves that history change to you (ADR 0004).
 
@@ -206,8 +207,8 @@ The install writes/updates, inside the target project:
 
 - `docs/vault/blueprints/` and `docs/vault/templates/feature-blueprint.md`
 - `docs/vault/README.md`
-- `.git/info/exclude` (adds `graphify-out/` once, in a git repository;
-  `.gitignore` is never touched)
+- `.git/info/exclude` of the repository it is in (adds the project's
+  `graphify-out/` once; `.gitignore` is never touched)
 - `AGENTS.md` (full harness instruction block, marker-delimited)
 - `CLAUDE.md` / `GEMINI.md` (3-line pointer to the AGENTS.md block, if selected)
 - `.claude/settings.json` (PreToolUse hook, only with `--hooks`)

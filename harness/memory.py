@@ -388,6 +388,9 @@ def cmd_init(args: argparse.Namespace) -> int:
             print(f"  created: {path}")
     else:
         print("  (already initialized -- nothing changed)")
+    if result.exclude.status == "failed":
+        note = f"  note: {result.exclude.note}; git will list .agent-harness/ as untracked until the line is added"
+        print(note, file=sys.stderr)
     print("\nNext: describe the project in .agent-harness/scope.md, then record")
     print("work with `agent-harness-memory remember --type decision --summary ...`.")
     return 0
@@ -1125,7 +1128,8 @@ def _touch_registry(args: argparse.Namespace) -> None:
 
     Only already-registered projects are touched (`touch_project` will not
     add one), and failure is swallowed: the registry is bookkeeping, and a
-    read-only home should not turn `status` into an error.
+    read-only home should not turn `status` into an error. The project's git
+    exclusion is seen to on the same terms (`memory_store.repair_git_exclude`).
     """
     target = getattr(args, "project", None) or getattr(args, "path", None)
     if not target:
@@ -1134,6 +1138,7 @@ def _touch_registry(args: argparse.Namespace) -> None:
     try:
         if (root / ".agent-harness").is_dir():
             memory_store.touch_project(root)
+            memory_store.repair_git_exclude(root)
     except OSError:
         pass
 

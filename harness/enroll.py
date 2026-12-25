@@ -25,16 +25,18 @@ memory even when steps 2 and 3 are skipped.
 **Memory never enters git.** `.agent-harness/` stays on disk beside the
 project, and the memory step lists it in the repository's private
 `.git/info/exclude` (ADR 0004) -- never in `.gitignore`, which would itself
-show up as a diff in everyone else's work. Re-running enroll adds the
-exclusion to a project enrolled before this rule existed. If the directory
-is *already tracked* by git the exclusion cannot hide it; enroll then prints
-the `git rm -r --cached` command and leaves that history change to you.
+show up as a diff in everyone else's work. The project may be any folder of the
+repository. One enrolled before this rule covered it gets the exclusion at its
+next session start or memory command. If the directory is *already tracked* by
+git the exclusion cannot hide it; enroll then prints the `git rm -r --cached`
+command and leaves that history change to you.
 
 The graph step does the same for `graphify-out/`, for the same reason: the
 graph and its caches are rebuilt per machine, and an untracked build output
 would otherwise sit in `git status` forever. A project that deliberately
 commits its graph keeps doing so -- the line is only added while git tracks
-nothing under `graphify-out/`.
+nothing under `graphify-out/`, and only by this command and install. For a
+subdirectory it names the graph of that project alone.
 
 Every step is idempotent, so this is also the right command to re-run later.
 
@@ -158,7 +160,7 @@ def _exclude_graph_output(root: Path) -> bool:
     if exclude.status == "tracked":
         print(f"                 git tracks {GRAPH_EXCLUDE_LINE}; not excluding it")
     elif exclude.status == "added":
-        print(f"                 excluded {GRAPH_EXCLUDE_LINE} via {exclude.path}")
+        print(f"                 excluded {exclude.line} via {exclude.path}")
     elif exclude.status == "failed":
         print(
             f"                 note: {exclude.note}; git will list "

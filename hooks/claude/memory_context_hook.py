@@ -53,7 +53,8 @@ Rules this hook lives by:
 
 Never builds an index, never opens a network socket, never loads the code
 graph (a table of contents has no room for blast-radius lines). It writes
-only a curation transition when a pointer verifies, and the session marker.
+only a curation transition when a pointer verifies, the session's marker and
+start snapshot, and the line that keeps the store out of git where it is missing.
 """
 
 from __future__ import annotations
@@ -484,6 +485,7 @@ def _emit_toc(project_root: Path, session_id: str | None = None) -> str:
     notice = _untrusted_store_notice(project_root, memory_store)
     if notice:
         return notice
+    memory_store.repair_git_exclude(project_root)  # a project enrolled earlier may lack it
 
     # Curate before selection so a newly verified document pointer is visible
     # as accepted in this very packet. A curation failure must not suppress a
@@ -590,6 +592,8 @@ def record_handoff_start(project_root: Path, session_id: str) -> bool:
         _, _, _, memory_store = _harness()
         if not memory_store.is_trusted_store(project_root):
             return False
+        # Before the snapshot, which takes in every file git would list.
+        memory_store.repair_git_exclude(project_root)
         from harness import handoff
 
         return handoff.record_start(project_root, session_id) is not None
