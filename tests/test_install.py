@@ -175,6 +175,54 @@ def test_hooks_merge_is_idempotent(tmp_path: Path) -> None:
     assert settings_after["hooks"]["PreToolUse"] == pre_tool_use
 
 
+def test_an_older_entry_of_a_hook_is_brought_up_to_date_not_doubled(tmp_path: Path) -> None:
+    project = tmp_path / "myproject"
+    project.mkdir()
+    install.install_hooks(project, install.HARNESS_ROOT)
+    settings_path = project / ".claude" / "settings.json"
+    current = json.loads(settings_path.read_text(encoding="utf-8"))
+
+    older = json.loads(json.dumps(current))
+    own = {"matcher": "Edit|Write", "hooks": [{"type": "command", "command": "npm run lint"}]}
+    [guard] = [e for e in older["hooks"]["PreToolUse"] if "claim_guard.py" in e["hooks"][0]["command"]]
+    wanted = set(guard["matcher"].split("|"))
+    guard["matcher"] = "Edit|Write"
+    older["hooks"]["PreToolUse"].insert(0, own)
+    settings_path.write_text(json.dumps(older), encoding="utf-8")
+
+    assert install.install_hooks(project, install.HARNESS_ROOT) == "updated"
+    after = json.loads(settings_path.read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
+    assert [entry["hooks"] for entry in after] == [own["hooks"], *(e["hooks"] for e in current["hooks"]["PreToolUse"])]
+    assert after[0] == own
+    [guard] = [entry for entry in after if "claim_guard.py" in entry["hooks"][0]["command"]]
+    assert set(guard["matcher"].split("|")) == wanted
+    assert install.install_hooks(project, install.HARNESS_ROOT) == "unchanged"
+
+
+@pytest.mark.parametrize("matcher", ["mcp__files__write|Edit|Write", "*", ""])
+def test_what_a_person_has_set_in_an_entry_of_a_hook_stays(matcher: str, tmp_path: Path) -> None:
+    project = tmp_path / "myproject"
+    project.mkdir()
+    install.install_hooks(project, install.HARNESS_ROOT)
+    settings_path = project / ".claude" / "settings.json"
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    [guard] = [e for e in settings["hooks"]["PreToolUse"] if "claim_guard.py" in e["hooks"][0]["command"]]
+    wanted = guard["matcher"].split("|")
+    guard["matcher"] = matcher
+    guard["hooks"][0] |= {"timeout": 60, "statusMessage": "Looking at claims"}
+    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+
+    install.install_hooks(project, install.HARNESS_ROOT)
+    after = json.loads(settings_path.read_text(encoding="utf-8"))
+    [entry] = [e for e in after["hooks"]["PreToolUse"] if "claim_guard.py" in e["hooks"][0]["command"]]
+    assert entry["hooks"] == guard["hooks"]
+    if matcher in ("*", ""):
+        assert entry["matcher"] == matcher  # it runs for every tool already
+    else:
+        assert entry["matcher"].split("|") == ["mcp__files__write", "Edit", "Write", *(t for t in wanted if t not in ("Edit", "Write"))]
+    assert install.install_hooks(project, install.HARNESS_ROOT) == "unchanged"
+
+
 def _snapshot(project: Path) -> dict[Path, bytes]:
     return {p: p.read_bytes() for p in project.rglob("*") if p.is_file()}
 

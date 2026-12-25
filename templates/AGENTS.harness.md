@@ -16,8 +16,10 @@ not promote your own conclusions.
 Before non-trivial implementation that the user has authorized, call
 `work_status` then `work_start` with the session id printed at session start
 and exact repository-relative paths. Work only in the returned branch/worktree.
-In Claude Code a claim is enforced: editing a path claimed by another active
-session is refused until that task finishes; your own claims never block you.
+In Claude Code a claim is enforced: an edit, or a shell command that names a
+path claimed by another active session as its output, is refused until that
+task finishes. What a script writes is not checked. Your own claims never
+block you.
 `work_start` also returns a task-scoped memory packet. `work_finish` records
 the branch, base, and final commit and releases the claim only. Commits and
 finished tasks are proposed to memory automatically at the end of each turn.
