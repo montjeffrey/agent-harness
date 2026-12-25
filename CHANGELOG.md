@@ -257,6 +257,7 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 - With automatic refresh on, a graph file that is lost, cut short or damaged
   after a good refresh is reported at every session start. It is built again
   once an hour has passed since that refresh.
+- The weekly archive keeps the note that a review left on an entry.
 - Semantic search failed after a new install, with "no attribute
   'enable_truncation'": tokenizers 1.0.0 (2026-12-15) removed a method that
   chromadb calls. The `semantic` extra now asks for `tokenizers<1`. Installing

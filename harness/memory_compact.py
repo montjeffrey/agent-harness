@@ -619,8 +619,46 @@ def render_archive(week: str, entries: Sequence[Mapping], now: datetime) -> str:
         if isinstance(source, Mapping) and source:
             detail = ", ".join(f"{k}: {v}" for k, v in sorted(source.items()))
             lines.append(f"  - source: {detail}")
+        if entry.get("review_note"):
+            lines.append(f"  - review note: {memory_store.one_line(entry['review_note'])}")
     lines.append("")
     return "\n".join(lines)
+
+
+# What begins an entry of an archive, or ends the one before it. Archives written
+# earlier hold summaries of several lines, so a line has to match in full.
+_ARCHIVE_PART_RE = re.compile(
+    rf"^(?:- `(?P<id>[^`\n]*)` (?P<type>[^\n]{{1,200}}?)/(?P<status>{'|'.join(memory_store.STATUSES)}) \([^\n]{{0,200}}?\): "
+    r"|## Compaction \d{4}-\d\d-\d\dT|# Archive \d{4}-W)",
+    re.MULTILINE,
+)
+
+
+def _split_last(text: str, label: str) -> tuple[str, str | None]:
+    """The text above the last line with this label, and what it says; of several in a row, the first one counts."""
+    line = rf"\n  - {label}: ([^\n]*)"
+    found = [*re.finditer(f"{line}(?:{line})*", text)]
+    return (text[: found[-1].start()], found[-1][1]) if found else (text, None)
+
+
+def archived_entries(directory: Path) -> Iterator[dict]:
+    """What `render_archive` kept of each entry, from every week's archive.
+
+    Only a project's store is compacted, so that is the scope of them all. The
+    source and the review note end an entry: a remark below them is not part of
+    it. Raises OSError for an archive that cannot be read.
+    """
+    for path in filter(Path.is_file, sorted((Path(directory) / "archive").glob("*.md"))):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise OSError(f"{path} is not UTF-8 text: {exc}") from exc
+        parts = [*_ARCHIVE_PART_RE.finditer(text)]
+        for part, end in zip(parts, [*(after.start() for after in parts[1:]), len(text)]):
+            if part["status"]:
+                summary, note = _split_last(text[part.end():end], "review note")
+                summary, _ = _split_last(summary, "source")
+                yield {**part.groupdict(), "scope": "project", "summary": summary.strip(), "review_note": note}
 
 
 def render_active(entries: Sequence[Mapping], week: str, now: datetime) -> tuple[str, int, int]:
