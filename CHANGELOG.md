@@ -257,6 +257,9 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 - With automatic refresh on, a graph file that is lost, cut short or damaged
   after a good refresh is reported at every session start. It is built again
   once an hour has passed since that refresh.
+- `memory_context` shows the stored memory also when curation cannot write the
+  store, and says that curation was skipped. An entry with a list or an object as
+  its type or scope no longer stops curation.
 - The weekly archive keeps the note that a review left on an entry.
 - Semantic search failed after a new install, with "no attribute
   'enable_truncation'": tokenizers 1.0.0 (2026-12-15) removed a method that
