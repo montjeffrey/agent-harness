@@ -16,7 +16,9 @@ without a model or external service.
   `memory_context` retrieval, and is available explicitly as
   `agent-harness-memory curate` / `memory_curate`.
 - It accepts only `memory_ingest` document pointers whose current normalized
-  file content matches the recorded digest.
+  file content matches the recorded digest. The entry stays `inferred` and is
+  shown as unreviewed document text until it is accepted in review: the
+  digest proves the document says it, not that it is right.
 - It rejects only exact duplicate proposals, retaining the earliest record and
   preserving the duplicate's audit note.
 - All other agent conclusions remain `proposed` and appear in a bounded
@@ -26,7 +28,7 @@ without a model or external service.
 
 ## Consequences
 
-- Routine document maps become durable automatically and are available on the
+- Routine document maps are accepted automatically and are available on the
   first context read after ingestion.
 - Human review is reserved for semantic judgments rather than provenance
   checks and duplicate cleanup.

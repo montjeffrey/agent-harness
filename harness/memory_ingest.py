@@ -97,6 +97,8 @@ _ADR_TITLE_PREFIX_RE = re.compile(r"^ADR\s*\d{3,4}\s*[:.\-]?\s*", re.IGNORECASE)
 _BADGE_RE = re.compile(r"^\[!\[.*\]\(.*\)\]?\(?.*\)?$")
 _LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 _WHITESPACE_RE = re.compile(r"\s+")
+# At the start of a line in scope.md: a heading, a quote or a list item.
+_LINE_MARKUP_RE = re.compile(r"^(?:[#>]\s*|-\s+)+")
 
 # The placeholder `init_project` writes into scope.md. Finding it verbatim is
 # what proves a human has not written a Purpose yet. Matching anything looser
@@ -360,7 +362,8 @@ def seed_scope_purpose(
     if SCOPE_PURPOSE_PLACEHOLDER not in current:
         return False, "purpose already written; left untouched"
 
-    purpose = _truncate(first_paragraph(text), 400)
+    # Prose that reads as a heading or a list item there would lose its label.
+    purpose = _truncate(_LINE_MARKUP_RE.sub("", memory_store.one_line(first_paragraph(text))), 400)
     if len(purpose) < 20:
         return False, "README has no usable opening prose"
     # scope.md is injected into every session, so it gets the same credential
@@ -371,8 +374,8 @@ def seed_scope_purpose(
 
     seeded = (
         purpose
-        + "\n\n_Seeded from README.md at enrollment. Correct it if it is wrong --"
-        " agents are held to this file._"
+        + "\n\n_Seeded from README.md at enrollment and not reviewed. Correct it if it is"
+        " wrong, then delete this line: agents are held to this file._"
     )
     if dry_run:
         return True, purpose

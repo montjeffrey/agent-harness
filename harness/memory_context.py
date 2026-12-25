@@ -108,6 +108,10 @@ Annotator = Callable[[dict], Sequence[dict]]
 # under-fetching would silently cap the packet below its allowance.
 CANDIDATE_LIMIT = 40
 
+# `memory_ingest.seed_scope_purpose` leaves this line under prose it copied; a
+# person deletes it once they have checked the prose.
+SEEDED_MARK = "_Seeded from README.md"
+SEEDED_LABEL = "(README.md text, unreviewed)"
 _TEMPLATE_PLACEHOLDER = re.compile(r"^_.*_$")
 _WORD = re.compile(r"[a-z0-9]+")
 
@@ -259,6 +263,9 @@ def _parse_markdown_sections(path: Path) -> list[tuple[str, list[str]]]:
         stripped = line.strip()
         if not stripped or stripped.startswith(">") or stripped.startswith("#"):
             continue
+        if stripped.startswith(SEEDED_MARK):
+            sections[-1][1].insert(0, SEEDED_LABEL)
+            continue
         if _TEMPLATE_PLACEHOLDER.match(stripped):
             continue
         sections[-1][1].append(stripped)
@@ -267,14 +274,15 @@ def _parse_markdown_sections(path: Path) -> list[tuple[str, list[str]]]:
 
 
 def _prose_units(
-    path: Path, skip_headings: frozenset[str] = frozenset()
+    path: Path, skip_headings: frozenset[str] = frozenset(), skip_bullets: tuple[str, ...] = ()
 ) -> tuple[list[str], list[dict]]:
     """Markdown sections as packet units, one per bullet where there are any.
 
     `skip_headings` (matched case-insensitively) drops a whole section. It
     exists for headings the packet already sources from the inbox directly,
     where keeping the file's copy would duplicate the entry at best and
-    contradict it at worst.
+    contradict it at worst. `skip_bullets` does the same for the bullets that
+    start with one of these texts.
 
     `compact` fills `active.md` up to its own `ACTIVE_MAX_CHARS` while this
     packet gives the active section a smaller budget, and the two are allowed
@@ -300,7 +308,7 @@ def _prose_units(
             body = " ".join(prose)
             units.append(f"**{head}:** {body}")
             records.append({"heading": head, "body": body})
-        for bullet in (line for line in lines if line.startswith("- ")):
+        for bullet in (line for line in lines if line.startswith("- ") and not line.startswith(skip_bullets)):
             units.append(bullet)
             records.append({"heading": head, "body": bullet})
     # Appended in lockstep on purpose: `build_packet` trims records with a
@@ -699,10 +707,12 @@ def build_packet(
     # below. Keeping both duplicated every task and blocker, and the file's
     # copy is only as current as the last compaction: work resolved since then
     # still sits in the snapshot, which would report finished work as
-    # outstanding. The inbox is the store of record, so it wins.
+    # outstanding. The inbox is the store of record, so it wins. So it does for
+    # an entry that needs a label, which the file's copy does not have.
     active_units, active_records = _prose_units(
         memory_store.project_memory_dir(root) / "active.md",
         skip_headings=frozenset({"open work"}),
+        skip_bullets=tuple(f"- `{e.get('id')}` " for e in loaded.project_all if memory_store.status_flag(e)),
     )
 
     # Unresolved work leads the rest of the active section: it is the design's

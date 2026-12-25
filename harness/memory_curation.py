@@ -5,7 +5,9 @@ pass removes the mechanical work without pretending to solve that semantic
 problem:
 
 * pointer entries created by :mod:`harness.memory_ingest` are accepted only
-  when their repository-relative file still hashes to the recorded digest;
+  when their repository-relative file still hashes to the recorded digest.
+  They stay ``inferred`` and are shown as unreviewed document text, because
+  the digest proves the words are the document's, not that they are right;
 * exact duplicate proposals are rejected with an audit note; and
 * every other proposal remains pending with a reason.
 
@@ -91,7 +93,7 @@ class CurationResult:
         """One bounded context-packet note, or ``None`` when fully settled."""
         pieces = []
         if self.accepted:
-            pieces.append(f"auto-accepted {len(self.accepted)} verified document pointer(s)")
+            pieces.append(f"auto-accepted {len(self.accepted)} unchanged document pointer(s), unreviewed")
         if self.auto_accepted:
             pieces.append(
                 f"auto-accepted {len(self.auto_accepted)} agent-recorded proposal(s) "
@@ -184,14 +186,13 @@ def curate(project_root: Path, now: datetime | None = None) -> CurationResult:
 
         reason = pointer_reason(entry, root)
         if reason is None:
-            source = entry.get("source") or {}
-            memory_review.apply_review(
-                directory,
-                entry_id,
-                "accept",
-                file=str(source["file"]),
-                now=now,
-            )
+            try:
+                memory_review.apply_review(
+                    directory, entry_id, "accept", now=now, auto=True, expected=entry
+                )
+            except (LookupError, ValueError):
+                pending.append((entry_id, AUTO_ACCEPT_REFUSED))
+                continue
             accepted.append(entry_id)
         elif reason == NEEDS_HUMAN_EVIDENCE and may_auto_accept():
             if entry.get("type") == "relationship":

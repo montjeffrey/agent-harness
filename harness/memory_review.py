@@ -9,9 +9,10 @@ Curation is the only other thing that promotes an entry, in two bounded
 cases: an ingested document pointer whose file still matches its digest, and
 -- only when the operator has set the `auto` acceptance policy in
 `~/.agent-harness/config.json` -- agent-recorded proposals in a trusted
-store. The second case goes through `apply_review(..., auto=True)`, which
-marks the entry `source.auto` and stamps none of the human marks above, so
-an unreviewed entry stays distinguishable from a reviewed one.
+store. Both go through `apply_review(..., auto=True)`, which marks the entry
+`source.auto` and stamps none of the human marks above. The entry stays
+`inferred` and is shown with a label, so an unreviewed entry stays
+distinguishable from a reviewed one.
 
 Four transitions, all terminal except `accept`:
 
@@ -185,7 +186,11 @@ def _with_evidence(
         result["commit"] = commit
     if file:
         result["file"] = file
-    if not any(result.get(key) for key in ("commit", "file")):
+    # Ingestion put the file and digest on a document's entry, so they say
+    # nothing about this review; the attestation has to be recorded.
+    if memory_store.is_unreviewed_document(source) or not any(
+        result.get(key) for key in ("commit", "file")
+    ):
         result["manual"] = True
     return result
 
@@ -247,9 +252,9 @@ def _plan_transition(
     created: dict | None = None
 
     if action == "accept" and auto:
-        # Acceptance by the operator's policy, not by a person: the status
-        # changes and nothing else is claimed. Confidence is left as recorded
-        # and no `manual` attestation is attached.
+        # Acceptance by curation, not by a person: the status changes and
+        # nothing else is claimed. Confidence is left as recorded and no
+        # `manual` attestation is attached.
         # Curation snapshots the proposals before it takes the lock, so a
         # person may have accepted this entry in between. Their review stands;
         # relabelling it `auto` would contradict the marks they left.
@@ -362,10 +367,10 @@ def apply_review(
     contract violation the transition would introduce. Nothing is written
     unless the whole transition validates.
 
-    `auto` is for curation under the `auto` acceptance policy only, and only
-    changes `accept`: the entry is marked `source.auto` and keeps its recorded
-    confidence instead of being stamped as confirmed by a person. No CLI or
-    MCP surface passes it.
+    `auto` is for curation only, and only changes `accept`: an inferred entry
+    can be accepted too. It is marked `source.auto` and shown with a label,
+    and keeps its recorded confidence instead of being stamped as confirmed
+    by a person. No CLI or MCP surface passes it.
 
     `expected` is the record as the caller saw it when deciding to act. When
     given, the transition is refused unless the entry still reads exactly

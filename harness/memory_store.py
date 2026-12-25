@@ -38,11 +38,13 @@ Entry contract (schema 1) -- one JSON object per line:
     tags        list[str], optional
 
 Trust rules enforced here rather than at the CLI, so every writer gets them:
-an ``inferred`` entry can never be ``accepted`` (review is what promotes it),
+an ``inferred`` entry cannot be ``accepted`` (review is what promotes it),
 and an ``accepted`` entry must carry a source or an explicit manual
-confirmation. Unknown extra fields are preserved for forward compatibility;
-readers skip records whose ``schema`` they do not understand and skip
-malformed lines outright rather than raising.
+confirmation. The one exception is an entry that `memory_curation` accepts:
+it is marked ``source.auto``, stays ``inferred`` and is shown with a label.
+Unknown extra fields are preserved for forward compatibility; readers skip
+records whose ``schema`` they do not understand and skip malformed lines
+outright rather than raising.
 """
 
 from __future__ import annotations
@@ -271,17 +273,30 @@ def is_auto_accepted(source: object) -> bool:
     return isinstance(source, Mapping) and source.get("auto") is True
 
 
+DOCUMENT_FLAG = "document text, unreviewed"
+
+
+def is_unreviewed_document(source: object) -> bool:
+    """Whether an entry's words are a repository document's own and no review
+    has accepted them. The digest is what ingestion records; a matching one
+    says the file is unchanged, not that what it says is right."""
+    return isinstance(source, Mapping) and bool(source.get("digest")) and source.get("manual") is not True
+
+
 def status_flag(entry: Mapping) -> str:
     """The marker a rendered entry must carry, or "" when it needs none.
 
     A reviewed, accepted entry is the unmarked case. Anything else says what it
-    is: its status when not accepted, and ``auto`` when it was accepted by
-    policy. One function for every renderer, so an unreviewed entry cannot be
-    labelled in the context packet and unlabelled in the session-start list.
+    is: its status when not accepted, that it is a document's own text, or
+    ``auto`` when it was accepted by policy. One function for every renderer,
+    so an unreviewed entry cannot be labelled in the context packet and
+    unlabelled in the session-start list.
     """
     status = str(entry.get("status") or "")
     if status != "accepted":
         return status
+    if is_unreviewed_document(entry.get("source")):
+        return DOCUMENT_FLAG
     return "auto" if is_auto_accepted(entry.get("source")) else ""
 
 
@@ -347,10 +362,9 @@ def validate_entry(entry: dict, now: datetime | None = None) -> dict:
     # ask whether it has a source, so the diagnostic names the real problem.
     #
     # `source.auto` is the one exception, and it is a label rather than
-    # evidence: curation writes it when the operator's acceptance policy is
-    # `auto` (see `memory_policy`). Such an entry is accepted while staying
-    # `inferred`, so nothing downstream can mistake it for one a human
-    # confirmed, and `has_evidence` still answers False for it.
+    # evidence: curation writes it on every entry it accepts. Such an entry is
+    # accepted while staying `inferred`, so nothing downstream can mistake it
+    # for one a human confirmed, and `has_evidence` does not count the mark.
     if status == "accepted" and not is_auto_accepted(source):
         if confidence == "inferred":
             raise ValueError(
