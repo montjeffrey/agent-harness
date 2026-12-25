@@ -638,7 +638,11 @@ def dispatch_memory(tool_name: str, arguments: dict) -> str:
         )
 
     try:
-        curation = memory_curation.curate(root) if tool_name == "memory_context" else None
+        try:
+            curation = memory_curation.curate(root) if tool_name == "memory_context" else None
+            curation_note = curation.note() if curation else None
+        except OSError as exc:  # as at session start: a store that curation cannot write is still read
+            curation_note = f"memory curation skipped: {exc}"
         if tool_name in ("memory_context", "memory_search"):
             # Filters are parsed and applied BEFORE anything is counted or
             # ranked: the adaptive gate below must see the number of entries
@@ -746,7 +750,6 @@ def dispatch_memory(tool_name: str, arguments: dict) -> str:
                 caveat = _graph_health_caveat(root)
                 if caveat:
                     graph_notes = [*graph_notes, caveat]
-            curation_note = curation.note() if curation else None
             packet = memory_context.build_packet(
                 root,
                 query=query,

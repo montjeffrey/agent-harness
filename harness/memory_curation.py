@@ -144,7 +144,7 @@ def curate(project_root: Path, now: datetime | None = None) -> CurationResult:
     directory = memory_store.project_memory_dir(root)
     entries = list(memory_store.iter_entries(directory))
     proposed = [entry for entry in entries if entry.get("status") == "proposed"]
-    seen: dict[tuple[object, object, str], dict] = {}
+    seen: dict[tuple[str, str, str], dict] = {}
     accepted: list[str] = []
     rejected: list[str] = []
     pending: list[tuple[str, str]] = []
@@ -167,9 +167,10 @@ def curate(project_root: Path, now: datetime | None = None) -> CurationResult:
         entry_id = str(entry.get("id") or "")
         if not entry_id:
             continue
+        # `str`, because a line edited by hand can hold an unhashable value here.
         key = (
-            entry.get("type"),
-            entry.get("scope"),
+            str(entry.get("type")),
+            str(entry.get("scope")),
             memory_compact.normalize_summary(entry.get("summary")),
         )
         first = seen.get(key)
