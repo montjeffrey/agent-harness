@@ -389,7 +389,7 @@ def test_a_docs_directory_linked_outside_the_repository_is_not_ingested(tmp_path
     assert memory_ingest.discover(root) == []
 
 
-def test_a_link_that_stays_inside_the_repository_is_still_followed(tmp_path: Path) -> None:
+def test_a_link_inside_the_repository_adds_nothing_beside_its_target(tmp_path: Path) -> None:
     root = _project(tmp_path)
     (root / "docs").mkdir()
     (root / "docs" / "real.md").write_text("# Real\n\nbody text here\n", encoding="utf-8")
@@ -397,4 +397,4 @@ def test_a_link_that_stays_inside_the_repository_is_still_followed(tmp_path: Pat
 
     found = memory_ingest.discover(root)
 
-    assert len(found) == 1  # the link and its target are one document
+    assert [path.name for path, _ in found] == ["real.md"]
