@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Iterator
 
-from harness import local_commits, memory_claims, memory_store
+from harness import console, local_commits, memory_claims, memory_store
 
 SCHEMA_VERSION = 1
 TASK_PREFIX = "work"
@@ -813,6 +813,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    console.utf8_output()  # plans, changes and branch names may hold any character
     args = parse_args(sys.argv[1:] if argv is None else argv)
     project = Path(args.project)
     try:

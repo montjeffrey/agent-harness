@@ -16,19 +16,6 @@ from harness.packets import Problem
 from harness.work import WorkError
 
 
-def _utf8_stdout() -> None:
-    """Plan text is the planner's and may hold any character; a piped stdout
-    on Windows defaults to the ANSI code page, where `print` raises on the
-    first character outside it."""
-    encoding = (getattr(sys.stdout, "encoding", None) or "").lower().replace("-", "")
-    reconfigure = getattr(sys.stdout, "reconfigure", None)
-    if encoding != "utf8" and reconfigure is not None:
-        try:
-            reconfigure(encoding="utf-8")
-        except (ValueError, OSError):
-            pass  # a closed or detached stream: print as it is rather than not at all
-
-
 def _require_id(value: str, what: str = "plan id") -> str:
     reason = packets.bad_id(value)
     if reason:
@@ -185,6 +172,5 @@ def add_subparser(sub: Any) -> None:
 
 
 def run(args: argparse.Namespace) -> int:
-    _utf8_stdout()
     handlers = {"new": command_new, "check": command_check, "show": command_show}
     return handlers[args.packet_command](args)
