@@ -951,7 +951,8 @@ inbox.
 
 Routine review is automated: SessionStart and `memory_context` run the same
 deterministic curation pass. It accepts only unchanged document pointers with
-a matching source digest and rejects exact duplicate proposals. An accepted
+a matching source digest and rejects exact duplicates: a repeat of an earlier
+proposal, and an agent's note that repeats an accepted entry. An accepted
 pointer stays `inferred` and is shown as `(document text, unreviewed)`: the
 digest proves the document says it, not that it is right. `review accept`
 removes the label. A Purpose copied from the README carries the same kind of

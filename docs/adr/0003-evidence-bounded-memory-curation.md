@@ -19,8 +19,11 @@ without a model or external service.
   file content matches the recorded digest. The entry stays `inferred` and is
   shown as unreviewed document text until it is accepted in review: the
   digest proves the document says it, not that it is right.
-- It rejects only exact duplicate proposals, retaining the earliest record and
-  preserving the duplicate's audit note.
+- It rejects only exact duplicates, preserving the duplicate's audit note: a
+  proposal that repeats an earlier one, and an agent's note that repeats an
+  accepted entry, whichever came first. Only spacing, the capital of the first word
+  and the full stop at the end may differ. A document pointer that nobody
+  reviewed is no original for a note.
 - All other agent conclusions remain `proposed` and appear in a bounded
   exception queue with a reason.
 - Curation does not compact, rebuild semantic indexes, summarize with a model,

@@ -8,7 +8,8 @@ problem:
   when their repository-relative file still hashes to the recorded digest.
   They stay ``inferred`` and are shown as unreviewed document text, because
   the digest proves the words are the document's, not that they are right;
-* exact duplicate proposals are rejected with an audit note; and
+* exact duplicate proposals are rejected with an audit note, as is an agent's
+  note that repeats an accepted entry; and
 * every other proposal remains pending with a reason.
 
 That is the whole pass under the default ``review`` acceptance policy.  When
@@ -16,9 +17,12 @@ the operator has set the policy to ``auto`` (see :mod:`harness.memory_policy`)
 and the store is one this machine trusts, the remaining agent-recorded
 proposals are accepted too.  They are marked ``source.auto`` and keep their
 recorded confidence, so an entry nobody reviewed is never presented as one a
-person confirmed.  Two kinds stay pending even then: a document pointer whose
-file changed, and a ``relationship`` entry, because accepting one widens which
-other projects a search may read.
+person confirmed.  These stay pending even then: a document pointer whose
+file changed; a ``relationship`` entry, because accepting one widens which
+other projects a search may read; a note that repeats an entry a person
+rejected or superseded, archived ones included; and a note that differs from an
+accepted entry only in capitals, marks or spaces, because that can be another
+fact.
 
 No model, network access, or summarisation is involved.  The pass is safe to
 run before every context retrieval because it is idempotent after it handles
@@ -27,6 +31,8 @@ the small set of newly ingested or duplicate records.
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -45,6 +51,9 @@ MAX_EXCEPTIONS = 10
 NEEDS_HUMAN_EVIDENCE = "requires human evidence"
 RELATIONSHIP_NEEDS_REVIEW = "relationship entries require human review"
 AUTO_ACCEPT_NOTE = "automatic curation: acceptance policy auto"
+# Opens the note on a duplicate curation rejects, and so tells that rejection
+# apart from one a person made.
+DUPLICATE_NOTE = "automatic curation: exact duplicate of "
 NOT_AGENT_NOTE = "not an agent-recorded note; requires human review"
 AUTO_ACCEPT_REFUSED = "could not be accepted automatically; review it by hand"
 DUPLICATE_KEPT = "repeats another note but could not be rejected automatically; review it by hand"
@@ -61,6 +70,9 @@ DRAFT_TAGS: frozenset[str] = frozenset({"handoff", "progress"})
 # those has a reason to wait for a person. An allow-list on purpose: a writer
 # added later is excluded until someone decides otherwise.
 _NOTE_SOURCE_KEYS: frozenset[str] = frozenset({"project"})
+
+# The word a summary begins with, if it stands on its own, so is not an option or a file.
+_FIRST_WORD_RE = re.compile(r"""\A[^\W\d_]+(?:['\u2019-][^\W\d_]+)*(?=[]),;:.!?"']*(?!\S))""")
 
 
 def is_agent_note(entry: dict) -> bool:
@@ -133,17 +145,98 @@ def pointer_reason(entry: dict, project_root: Path) -> str | None:
     return None
 
 
+def _key(entry: dict, summary: str) -> tuple[str, str, str]:
+    # `str`, because a line edited by hand can hold an unhashable value here.
+    return str(entry.get("type")), str(entry.get("scope")), summary
+
+
+def _shown_summary(entry: dict) -> str:
+    # Composed, because a letter with an accent looks the same in both forms.
+    return unicodedata.normalize("NFC", memory_store.one_line(entry.get("summary")))
+
+
+def _ends_a_sentence(text: str) -> bool:
+    """Whether the full stop at the end is not part of an argument, as in "git add .", "src/." and "main..". """
+    if len(text) < 2 or text[-1] != ".":
+        return False
+    before = unicodedata.category(text[-2])
+    return before[0] in "LMN" or before in ("Pe", "Pf", "Pi") or text[-2] in "\"'`%+#_"
+
+
+def _without_capital(found: re.Match[str]) -> str:
+    # Not for a name, a unit or a key, as in "OrderService", "5 MW" or "press G".
+    text = found[0]
+    return text[0].lower() + text[1:] if text[1:].islower() else text
+
+
+def _statement(entry: dict) -> tuple[str, str, str]:
+    """What an exact duplicate shares with its original.
+
+    Only spacing, the capital of the first word and the full stop at the end
+    may differ. Anything else can make it another fact, such as the point in
+    "1.5 seconds" or the capital in "The class is User, not user".
+    """
+    text = _shown_summary(entry)
+    if _ends_a_sentence(text):
+        text = text[:-1]
+    return _key(entry, _FIRST_WORD_RE.sub(_without_capital, text))
+
+
+def _wording(entry: dict) -> tuple[str, str, str]:
+    """What two entries share that may say the same: capitals, marks and spaces do not count."""
+    return _key(entry, memory_compact.normalize_summary(_shown_summary(entry)))
+
+
+def _shown_id(entry: dict) -> str:
+    # Printed by the CLI, so kept to what any console can show.
+    return memory_store.one_line(entry.get("id")).encode("ascii", "backslashreplace").decode()
+
+
+def _is_decided(entry: dict) -> bool:
+    """Whether a note with the wording of ``entry`` waits for a person.
+
+    A duplicate that this pass rejected says nothing about the statement, and
+    work that comes up again after it was resolved is new.
+    """
+    status = entry.get("status")
+    return status in ("accepted", "superseded") or (
+        status == "rejected" and not str(entry.get("review_note")).startswith(DUPLICATE_NOTE)
+    )
+
+
+def _why_wait(entry: dict, alike: list[dict]) -> str | None:
+    """Why ``entry`` waits for a person, given the decided entries that are ``alike`` in wording."""
+    for earlier in alike:
+        if _statement(earlier) == _statement(entry):
+            return f"repeats {_shown_id(earlier)}, which is {earlier['status']}"
+    if alike:
+        first = alike[0]
+        return f"differs from {_shown_id(first)}, which is {first['status']}, only in capitals, marks or spaces"
+    return None
+
+
 def curate(project_root: Path, now: datetime | None = None) -> CurationResult:
     """Apply deterministic curation rules to one project's pending entries.
 
-    Raises only on a failed review write.  A malformed entry is already
-    excluded by ``iter_entries``; an unverifiable source is an expected pending
-    state rather than a failed curation pass.
+    Raises only on a failed review write, and on an archive that cannot be read,
+    because that may hold a rejection.  A malformed entry is already excluded by
+    ``iter_entries``; an unverifiable source is an expected pending state rather
+    than a failed curation pass.
     """
     root = Path(project_root)
     directory = memory_store.project_memory_dir(root)
     entries = list(memory_store.iter_entries(directory))
     proposed = [entry for entry in entries if entry.get("status") == "proposed"]
+    if not proposed:
+        return CurationResult((), (), ())
+    known = {
+        _statement(entry): entry
+        for entry in reversed(entries)
+        if entry.get("status") == "accepted"
+        and isinstance(entry.get("id"), str)
+        # Nobody reviewed that text, and its document may say something else by now.
+        and not memory_store.is_unreviewed_document(entry.get("source"))
+    }
     seen: dict[tuple[str, str, str], dict] = {}
     accepted: list[str] = []
     rejected: list[str] = []
@@ -163,24 +256,35 @@ def curate(project_root: Path, now: datetime | None = None) -> CurationResult:
             )
         return auto_allowed
 
+    # The decided entries of each wording, also those in the weekly archives.
+    # Read once, when the first note could be accepted.
+    decided: dict[tuple[str, str, str], list[dict]] | None = None
+
+    def doubt(entry: dict) -> str | None:
+        nonlocal decided
+        if decided is None:
+            decided = {}
+            for earlier in (*entries, *memory_compact.archived_entries(directory)):
+                if _is_decided(earlier):
+                    decided.setdefault(_wording(earlier), []).append(earlier)
+        return _why_wait(entry, decided.get(_wording(entry), []))
+
     for entry in proposed:
         entry_id = str(entry.get("id") or "")
         if not entry_id:
             continue
-        # `str`, because a line edited by hand can hold an unhashable value here.
-        key = (
-            str(entry.get("type")),
-            str(entry.get("scope")),
-            memory_compact.normalize_summary(entry.get("summary")),
-        )
-        first = seen.get(key)
+        key = _statement(entry)
+        note = is_agent_note(entry)
+        # A repeat of an accepted entry never becomes the proposal that later
+        # ones are compared with: they are each weighed on their own.
+        first = (known.get(key) if note else None) or seen.get(key)
         if first:
             try:
                 memory_review.apply_review(
                     directory,
                     entry_id,
                     "reject",
-                    note=f"automatic curation: exact duplicate of {first['id']}",
+                    note=f"{DUPLICATE_NOTE}{memory_store.one_line(first.get('id'))}",
                     now=now,
                     expected=entry,
                     duplicate_of=first,
@@ -208,8 +312,11 @@ def curate(project_root: Path, now: datetime | None = None) -> CurationResult:
             if entry.get("type") == "relationship":
                 pending.append((entry_id, RELATIONSHIP_NEEDS_REVIEW))
                 continue
-            if not is_agent_note(entry):
+            if not note:
                 pending.append((entry_id, NOT_AGENT_NOTE))
+                continue
+            if why := doubt(entry):
+                pending.append((entry_id, why))
                 continue
             try:
                 review = memory_review.apply_review(
@@ -228,6 +335,7 @@ def curate(project_root: Path, now: datetime | None = None) -> CurationResult:
                 pending.append((entry_id, AUTO_ACCEPT_REFUSED))
                 continue
             seen[key] = review.entry
+            decided.setdefault(_wording(entry), []).append(review.entry)
             auto_accepted.append(entry_id)
         else:
             pending.append((entry_id, reason))

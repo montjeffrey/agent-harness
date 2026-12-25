@@ -150,7 +150,7 @@ def test_auto_policy_still_rejects_exact_duplicates_first(tmp_path: Path) -> Non
     _remember(
         root,
         {"type": "lesson", "summary": "Quote Windows paths."},
-        {"type": "lesson", "summary": "quote windows paths"},
+        {"type": "lesson", "summary": "quote Windows paths"},
     )
 
     result = memory_curation.curate(root, now=NOW)

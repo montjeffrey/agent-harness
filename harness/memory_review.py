@@ -53,8 +53,9 @@ The `auto` policy is a different trade and should be read as one. The switch
 is the operator's: it lives under the home directory, which a repository
 cannot write (see `memory_policy` for what that does and does not cover).
 But once it is on, a note an agent records is accepted at the next curation
-pass, with no person in between. What the policy keeps is the label, not the
-gate: such an entry is `source.auto`, stays `inferred`, renders as `(auto)`,
+pass, with no person in between, unless it repeats an entry that is accepted
+or that a person rejected or superseded. What the policy keeps is the label, not
+the gate: such an entry is `source.auto`, stays `inferred`, renders as `(auto)`,
 and is never promoted into `durable.md`.
 """
 
