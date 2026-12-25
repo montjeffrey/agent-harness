@@ -25,6 +25,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -32,12 +34,14 @@ jobs:
           python-version: "3.12"
 
       - name: Verify tag matches pyproject.toml version
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
           python -c "
-          import sys, tomllib
+          import os, sys, tomllib
           from pathlib import Path
 
-          tag = '${{ github.ref_name }}'
+          tag = os.environ['TAG']
           if not tag.startswith('v'):
               print(f'unexpected tag ref {tag!r} (expected a v* tag)', file=sys.stderr)
               sys.exit(1)

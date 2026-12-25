@@ -1,0 +1,48 @@
+{
+  "results": [
+    {
+      "code": "639         result = subprocess.run(\n640             key_command, shell=True, capture_output=True, text=True, check=False, timeout=30\n641         )\n642     except subprocess.TimeoutExpired:\n643         return CheckResult(\"FAIL\", \"graph backend\", \"key_command did not finish within 30s\")\n",
+      "col_offset": 17,
+      "end_col_offset": 9,
+      "filename": "harness/doctor.py",
+      "issue_confidence": "HIGH",
+      "issue_cwe": {
+        "id": 78,
+        "link": "https://cwe.mitre.org/data/definitions/78.html"
+      },
+      "issue_severity": "HIGH",
+      "issue_text": "subprocess call with shell=True identified, security issue.",
+      "line_number": 640,
+      "line_range": [
+        639,
+        640,
+        641
+      ],
+      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b602_subprocess_popen_with_shell_equals_true.html",
+      "test_id": "B602",
+      "test_name": "subprocess_popen_with_shell_equals_true"
+    },
+    {
+      "code": "169     result = subprocess.run(\n170         key_command, shell=True, capture_output=True, text=True, check=False\n171     )\n172     if result.returncode != 0:\n173         raise SystemExit(f\"key_command for {env_var} failed (exit {result.returncode})\")\n",
+      "col_offset": 13,
+      "end_col_offset": 5,
+      "filename": "harness/graph_refresh.py",
+      "issue_confidence": "HIGH",
+      "issue_cwe": {
+        "id": 78,
+        "link": "https://cwe.mitre.org/data/definitions/78.html"
+      },
+      "issue_severity": "HIGH",
+      "issue_text": "subprocess call with shell=True identified, security issue.",
+      "line_number": 170,
+      "line_range": [
+        169,
+        170,
+        171
+      ],
+      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b602_subprocess_popen_with_shell_equals_true.html",
+      "test_id": "B602",
+      "test_name": "subprocess_popen_with_shell_equals_true"
+    }
+  ]
+}

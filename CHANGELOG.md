@@ -19,6 +19,7 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 
 ### Added
 
+- `bandit` and `zizmor` run on every pull request.
 - `agent-harness-footprint` (`harness/footprint.py`): the memory each agent
   session holds, by role (client, harness server, gate, other servers, other
   children), then free commit and headroom. `--json` gives the same data.
