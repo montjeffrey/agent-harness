@@ -31,13 +31,19 @@ Guarantees:
   is replaced only under a lock on a second file and is never moved. A request
   that finds another repository's refresh running does nothing and is made
   again at a later session start. A failed attempt is not repeated for the
-  same HEAD for `RETRY_AFTER_SECONDS`; a successful one is not repeated for
-  the same HEAD at all (the session is told once instead).
+  same HEAD for `RETRY_AFTER_SECONDS`. A successful one that left the graph
+  behind, or left no readable graph, is not repeated for the same HEAD (the
+  session is told once instead). A graph that could be read since and is
+  later cut short, damaged or deleted is built again once
+  `RETRY_AFTER_SECONDS` have passed since the last refresh for the same HEAD
+  finished; until then every session is told that the graph file is missing
+  or cannot be read.
 * **No state inside the repository.** State lives in `~/.agent-harness/graph-auto/`:
-  the switch, the lock, and per repository `<project-id>/state.json` and
-  `<project-id>/refresh.log`. The worker runs from that folder; only graphify
-  itself runs from the repository root, where it writes `graphify-out/`, and
-  an existing semantic index is updated in place there.
+  the switch, the lock, and per repository `<project-id>/state.json`,
+  `<project-id>/readable.json` and `<project-id>/refresh.log`. The worker runs
+  from that folder; only graphify itself runs from the repository root, where
+  it writes `graphify-out/`, and an existing semantic index is updated in place
+  there.
 * **Degrades to a message.** Missing graphify, a spawn failure or an output
   folder git does not ignore each become one explanatory line, never an
   exception.
@@ -89,6 +95,7 @@ SWITCH_NAME = "enabled"
 
 LOCK_NAME = "refresh.lock"
 STATE_NAME = "state.json"
+READABLE_NAME = "readable.json"
 LOG_NAME = "refresh.log"
 
 WORKER_TIMEOUT_SECONDS = 1800
@@ -100,6 +107,7 @@ MAX_UNSTARTED_ATTEMPTS = 3
 LOG_MAX_BYTES = 256 * 1024
 MIN_INDEX_SECONDS = 60
 NO_HEAD_KEY = "none"
+_LOST_GRAPH = "a refresh for this commit ran, the graph file is missing or cannot be read now"
 
 HARNESS_ROOT = Path(__file__).resolve().parent.parent
 
@@ -184,6 +192,29 @@ def read_built_commit(graph_path: Path) -> str | None:
     metadata = graph_location.load_graph_metadata(graph_path)
     value = metadata.get("built_at_commit") if metadata else None
     return value if isinstance(value, str) and value else None
+
+
+def _readable(graph_path: Path, folder: Path) -> bool:
+    """Whether the whole file parses as a graph. Never raises.
+
+    The version that last did is noted in `folder`, so that this parses a graph
+    of many megabytes only after a change of it, not at every session start.
+    """
+    note = folder / READABLE_NAME
+    try:
+        version = graph_location.file_signature(graph_path)
+        if _read_json(note) == version:
+            return True
+        if graph_location.load_graph_metadata(graph_path) is None:
+            return False
+    except Exception:  # noqa: BLE001 -- e.g. nesting too deep to parse: not readable
+        return False
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        _write_state(note, version)
+    except OSError as exc:
+        log.warning("could not note that the graph is readable: %s", exc)
+    return True
 
 
 def assess(repo_root: Path) -> tuple[bool, str, str | None, str | None]:
@@ -406,8 +437,13 @@ def _is_number(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _held(state: dict | None, key: str, reason: str, now: float) -> Outcome | None:
+def _held(state: dict | None, key: str, reason: str, now: float, was_readable: bool) -> Outcome | None:
     """Whether the recorded attempt for this HEAD still blocks a new spawn.
+
+    A successful attempt blocks for good, except when a readable graph was
+    there at its finish or later (or its record does not say) and the file is
+    now missing or invalid: then it blocks only for `RETRY_AFTER_SECONDS` from
+    its finish.
 
     Every comparison is `0 <= age < window`: a timestamp in the future (clock
     set back, a copied folder) never counts as a recent attempt. A request
@@ -417,13 +453,19 @@ def _held(state: dict | None, key: str, reason: str, now: float) -> Outcome | No
     """
     if state is None or state.get("head") != key:
         return None
+    finished = state.get("finished_at")
     if state.get("ok") is True:
-        still = "is still missing" if reason == "missing" else "still reports an older commit"
+        if reason in ("missing", "invalid") and (was_readable or state.get("graph") is not False):
+            if _is_number(finished) and 0 <= now - finished < RETRY_AFTER_SECONDS:
+                return Outcome(Decision.COOLDOWN, _LOST_GRAPH)
+            return None
+        still = {"missing": "is still missing", "invalid": "still cannot be read"}.get(
+            reason, "still reports an older commit"
+        )
         return Outcome(
             Decision.COOLDOWN,
             f"the refresh for this commit already ran and the graph {still}",
         )
-    finished = state.get("finished_at")
     if _is_number(finished):
         if 0 <= now - finished < RETRY_AFTER_SECONDS:
             return Outcome(Decision.COOLDOWN, str(state.get("error") or "unknown error"))
@@ -531,7 +573,11 @@ def _request_refresh(
             "primary checkout's graph",
             manual=False,
         )
+    folder = repo_state_dir(repo_root)
     needed, reason, built, head = assess(repo_root)
+    # The commit stamp at the end of a damaged file can still read well.
+    if reason not in ("missing", "invalid") and not _readable(repo_root / graph_location.GRAPH_RELATIVE_PATH, folder):
+        needed, reason, built = True, "invalid", None
     if not needed or (reason == "missing" and not allow_build):
         return Outcome(Decision.NOT_NEEDED, built=built, head=head)
     refused = _refusal(repo_root)
@@ -544,11 +590,11 @@ def _request_refresh(
         if _lock_is_for(lock, repo_root):
             return Outcome(Decision.RUNNING, _since(lock.get("started_at")), built, head)
         return Outcome(Decision.BUSY, "another repository's graph refresh is running", built, head)
-    folder = repo_state_dir(repo_root)
     state = _read_json(folder / STATE_NAME)
-    held = _held(state, key, reason, current)
+    held = _held(state, key, reason, current, (folder / READABLE_NAME).exists())
     if held is not None:
-        if state is not None and state.get("ok") is True:
+        # A lost graph is told to every session, so it is never marked as reported.
+        if state is not None and state.get("ok") is True and held.detail != _LOST_GRAPH:
             return _settled(folder, state, held, built, head)
         return Outcome(held.decision, held.detail, built, head)
 
@@ -852,10 +898,15 @@ def _run_worker(
             _note_verified(repo_root, key)
         except (Exception, SystemExit) as exc:  # noqa: BLE001 -- recorded, not raised
             error = _one_line(exc)
+        readable = _readable(repo_root / graph_location.GRAPH_RELATIVE_PATH, folder)
+        if not readable:  # a graph from before this refresh no longer counts
+            with contextlib.suppress(OSError):
+                (folder / READABLE_NAME).unlink(missing_ok=True)
         finished = time.time() if now is None else now
         _write_state(folder / STATE_NAME, {
             "head": key, "started_at": started, "finished_at": finished,
             "ok": not error, "error": error, "index": index,
+            "graph": readable,
             "seconds": round(finished - started, 1),
         })
     finally:
@@ -904,6 +955,11 @@ def describe(outcome: Outcome, repo_root: Path) -> str | None:
             "This repository's refresh will be requested at a later session start."
         )
     if decision is Decision.COOLDOWN:
+        if outcome.detail == _LOST_GRAPH:
+            return (
+                f"{prefix}Code graph cannot be used: {outcome.detail}. "
+                f"Retry by hand with:\n  {_manual_command(repo_root)}"
+            )
         return (
             f"{prefix}Code graph is out of date and the last automatic refresh did not fix it: "
             f"{outcome.detail}. Retry by hand with:\n  {_manual_command(repo_root)}"

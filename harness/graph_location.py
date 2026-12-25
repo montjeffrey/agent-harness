@@ -170,10 +170,8 @@ def load_graph_metadata(graph_path: Path) -> dict | None:
     `nodes`/`links` keys) -- callers treat None as `GraphHealth.INVALID`.
     """
     try:
-        text = graph_path.read_text(encoding="utf-8", errors="replace")
-    except (OSError, ValueError):
-        # ValueError covers UnicodeDecodeError and similar decode failures
-        # that `errors="replace"` doesn't already absorb.
+        text = graph_path.read_text(encoding="utf-8")
+    except (OSError, ValueError):  # ValueError covers UnicodeDecodeError
         return None
     try:
         data = json.loads(text)
@@ -225,7 +223,8 @@ def git_is_dirty(repo_root: Path) -> bool | None:
     return bool(result.stdout.strip())
 
 
-def _file_signature(graph_path: Path) -> dict[str, int]:
+def file_signature(graph_path: Path) -> dict[str, int]:
+    """What tells one version of the graph file from the next. Raises OSError when it cannot be read."""
     stat = graph_path.stat()
     return {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
 
@@ -237,7 +236,7 @@ def record_verified(graph_path: Path, commit: str) -> None:
     so the stamp by itself reads as stale for good. Raises OSError when the
     note cannot be written.
     """
-    note = json.dumps({"commit": commit, **_file_signature(graph_path)})
+    note = json.dumps({"commit": commit, **file_signature(graph_path)})
     with atomic_sibling(graph_path.with_name(VERIFIED_NAME)) as tmp:
         tmp.write_text(note + "\n", encoding="utf-8")
 
@@ -247,7 +246,7 @@ def verified_commit(graph_path: Path) -> str | None:
     try:
         with graph_path.with_name(VERIFIED_NAME).open("rb") as fh:
             note = json.loads(fh.read(_VERIFIED_MAX_BYTES))
-        signature = _file_signature(graph_path)
+        signature = file_signature(graph_path)
     except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(note, dict) or {k: note.get(k) for k in signature} != signature:

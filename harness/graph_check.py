@@ -87,11 +87,13 @@ def _linked_worktree(primary: Path, user_scope: bool) -> str | None:
         f"{_PREFIX}This is a linked worktree: no code graph is built per worktree; "
         "the primary checkout's graph is used. "
     )
-    reported = _requested(graph_auto.request_refresh(primary, allow_build=True), primary)
+    outcome = graph_auto.request_refresh(primary, allow_build=True)
+    reported = _requested(outcome, primary)
     if reported:
         return lead + reported.removeprefix(_PREFIX)
     graph = primary / graph_location.GRAPH_RELATIVE_PATH
-    if user_scope or not graph.exists():
+    unreadable = outcome.decision is Decision.SETTLED and outcome.built is None
+    if user_scope or unreadable or not graph.exists():
         return None
     verified = graph_location.verified_commit(graph)
     built = graph_auto.read_built_commit(graph)

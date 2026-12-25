@@ -346,12 +346,15 @@ manual refresh.
 After a refresh that failed or did not finish, the session is told and nothing
 retries for that commit for an hour. After one that succeeded but left the
 graph behind, the session is told once and nothing retries for that commit at
-all. A request that never produced a worker is made again after a minute, and
+all. If the graph file is lost or damaged after a good refresh, every session is
+told, and it is built again once an hour has passed since that refresh. A
+request that never produced a worker is made again after a minute, and
 after three in a row the session is told and it rests for an hour. In every
 case you can run `python harness/graph_auto.py run <repo-root>` by hand. The
 lock, state and log are kept outside your repositories, in
 `~/.agent-harness/graph-auto/` (`refresh.lock`, and per repository
-`<project-id>/state.json` and `<project-id>/refresh.log`). Inside a repository
+`<project-id>/state.json`, `<project-id>/readable.json` and
+`<project-id>/refresh.log`). Inside a repository
 only `graphify-out/` is written: by graphify, by the update of a semantic
 index that already exists there, and by a small `harness-verified.json` when a
 refresh finds nothing to change. graphify then keeps the older commit in
