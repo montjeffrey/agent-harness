@@ -1187,9 +1187,8 @@ def test_a_file_that_git_only_ignores_by_now_is_not_called_deleted(
 
 
 def test_an_ignored_file_whose_name_is_not_text_is_not_called_deleted(clone: Path, tmp_path: Path) -> None:
-    name = os.path.join(os.fsencode(clone), b"caf\xe9.log")
     try:
-        with open(name, "wb") as file:
+        with open(os.path.join(os.fsencode(clone), b"caf\xe9.log"), "wb") as file:
             file.write(b"x\n")
     except (OSError, ValueError):
         pytest.skip("the names of files are always text here")
