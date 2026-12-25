@@ -76,6 +76,12 @@ def test_visible_text_is_unchanged(text: str) -> None:
     assert plain_text.visible(text) == text
 
 
+def test_ordinary_text_is_not_looked_at_letter_by_letter(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(plain_text, "_replacement", None)  # a store holds thousands of notes
+    text = "\u041f\u0440\u043e\u0432\u0435\u0440\u043a\u0430\u00a0: caf\u00e9\n\n\t\u65e5\u672c\u3000\u2705"
+    assert plain_text.visible(text) == text
+
+
 @pytest.mark.parametrize("text", [
     "\u0627\u0644\u0639\u0627\u0644\u0645\u064a\u0646 \u06dd\u0662",  # the end of a verse and its number
     "\u0600\u0661 \u0601\u0662 \u0602\u0663 \u0603\u0664 \u0604\u0665 \u0605\u0666",

@@ -37,6 +37,8 @@ _BLANKS = re.compile(
 # An empty braille cell and two Hangul fillers, drawn as a gap the way a space is.
 _EMPTY_CELLS = frozenset("\u2800\u3164\uffa0")
 _CONTROLS = re.compile("[\x00-\x08\x0b-\x1f\x7f]")
+# Without any of these, text that Python calls printable stays as it is, and so do the blanks in it.
+_ALTERED = re.compile(f"{_CONTROLS.pattern}|{_BLANKS.pattern}|[\x85\u2028\u2029{''.join(_EMPTY_CELLS | _KEPT)}]")
 
 
 def _replacement(ch: str) -> str:
@@ -52,5 +54,7 @@ def visible(text: str) -> str:
     """`text` without invisible characters; line feeds and tabs are kept."""
     if text.isascii():
         return _CONTROLS.sub(" ", text)
+    if "".join(text.split()).isprintable() and not _ALTERED.search(text):
+        return text
     text = "".join(ch if " " <= ch <= "~" else _replacement(ch) for ch in text)
     return _LEADING.sub(r"\1", _JOINED.sub(r"\1", text))
