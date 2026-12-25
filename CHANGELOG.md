@@ -246,6 +246,10 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
   pipe's default encoding is (`harness/console.py`), so a project folder or a
   note may hold any character on Windows. This covers the memory packet, the
   hand-off, the graph check, `graph_auto.py` and `graph_query.py`.
+- `agent-harness-work` prints UTF-8 for every command, as `packet` already did.
+  `diff` and `start` used to stop with an error when a change or a base branch
+  held a character outside the console's code page, such as `→` on a piped
+  Windows console.
 - Semantic search failed after a new install, with "no attribute
   'enable_truncation'": tokenizers 1.0.0 (2026-12-15) removed a method that
   chromadb calls. The `semantic` extra now asks for `tokenizers<1`. Installing
