@@ -16,6 +16,8 @@ from harness import mcp_server, memory_store, work
 NOW = datetime(2026, 8, 24, 12, 0, tzinfo=timezone.utc)
 IN_THE_WAY = "switching it could overwrite files that Git does not track"
 HALF_WAY = "it may have stopped half-way: `git status` shows changes in the checkout"
+LOCKED = " is there: remove it if no other Git program is running"
+HOOK = "a hook that Git ran may still be running"
 
 
 def _run(repo: Path, *args: str) -> str:
@@ -403,6 +405,7 @@ def test_an_interrupt_in_the_middle_of_a_switch_names_what_stays(
         if args[0] != "switch":
             return git(folder, *args, **kwargs)
         _write(repo, "new.py", "half of")
+        _write(repo, ".git/index.lock", "")
         raise KeyboardInterrupt
 
     monkeypatch.setattr(work, "_git", interrupted)
@@ -410,8 +413,203 @@ def test_an_interrupt_in_the_middle_of_a_switch_names_what_stays(
     with pytest.raises(KeyboardInterrupt) as caught:
         _start(repo)
 
-    assert caught.value.__notes__ == [HALF_WAY]
+    half_way, lock = caught.value.__notes__
+    assert half_way == HALF_WAY
+    assert Path(lock.removesuffix(LOCKED)) == repo / ".git" / "index.lock"
     assert _state(repo) == before
+
+
+@pytest.mark.parametrize("worktree_mode", ["always", "never"])
+def test_a_second_interrupt_does_not_end_the_undoing(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, worktree_mode: str,
+) -> None:
+    _ahead(repo, "new.py")
+    before = _state(repo)
+    git, again = work._git, []
+
+    def interrupted(folder: Path, *args: str, **kwargs: str) -> str:
+        if args[:2] in (("worktree", "remove"), ("branch", "-D")) and args[0] not in again:
+            again.append(args[0])
+            raise KeyboardInterrupt
+        return git(folder, *args, **kwargs)
+
+    def stop(*_args: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(work, "_git", interrupted)
+    monkeypatch.setattr(work, "_save_tasks", stop)
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        _start(repo, worktree_mode=worktree_mode)
+
+    assert again and not hasattr(caught.value, "__notes__")
+    assert _state(repo) == before
+    assert len(_run(repo, "worktree", "list").splitlines()) == 1
+
+
+def test_an_undoing_that_is_interrupted_each_time_names_what_may_stay(
+    repo: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    git = work._git
+
+    def interrupted(folder: Path, *args: str, **kwargs: str) -> str:
+        if args[:2] == ("branch", "-D"):
+            raise KeyboardInterrupt
+        return git(folder, *args, **kwargs)
+
+    def full_disk(*_args: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(work, "_git", interrupted)
+    monkeypatch.setattr(work, "_save_tasks", full_disk)
+
+    with pytest.raises(work.WorkError) as caught:
+        _start(repo)
+
+    [branch] = [name for name in _run(repo, "branch", "--format=%(refname:short)").split() if name != "main"]
+    text = f"disk full; undoing it was interrupted: the branch {branch} and files in "
+    assert str(caught.value).startswith(text) and str(caught.value).endswith(" may stay")
+
+
+@pytest.mark.parametrize("worktree_mode", ["auto", "never"])
+def test_a_git_that_is_running_does_not_change_what_a_file_in_the_way_does(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, worktree_mode: str,
+) -> None:
+    _ahead(repo, "app.lock")
+    _ignore(repo, "app.lock")
+    _write(repo, "app.lock", "mine\n")
+    _write(repo, ".git/index.lock", "")
+
+    if worktree_mode == "never":
+        with pytest.raises(work.WorkError, match=f"^cannot use the primary checkout: {IN_THE_WAY}: app.lock; retry"):
+            _start(repo, worktree_mode=worktree_mode)
+    else:
+        task, choice = _start(repo, worktree_mode=worktree_mode)
+        assert Path(task.worktree) != repo and choice.note.endswith(f"{IN_THE_WAY}: app.lock")
+    assert (repo / "app.lock").read_text(encoding="utf-8") == "mine\n"
+
+
+def _too_slow(folder: Path, *args: str) -> work.WorkError:
+    slow = work.WorkError(f"could not run git {args[0]}")
+    slow.__cause__ = subprocess.TimeoutExpired(["git", "-C", str(folder), *args], 30)
+    return slow
+
+
+@pytest.mark.parametrize("worktree_mode", ["auto", "never"])
+def test_a_git_that_runs_out_of_time_ends_the_start_and_names_its_lock(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, worktree_mode: str,
+) -> None:
+    _ahead(repo, "app.lock")
+    _ignore(repo, "app.lock")
+    _write(repo, "app.lock", "mine\n")
+    before = _state(repo)
+    git = work._git
+
+    def slow(folder: Path, *args: str, **kwargs: str) -> str:
+        if args[0] != "switch":
+            return git(folder, *args, **kwargs)
+        _write(repo, ".git/index.lock", "")
+        raise _too_slow(folder, *args)
+
+    monkeypatch.setattr(work, "_git", slow)
+
+    with pytest.raises(work.WorkError) as caught:
+        _start(repo, worktree_mode=worktree_mode)
+
+    problem, lock, hook = str(caught.value).split("; ")
+    assert (problem, hook) == ("could not run git switch", HOOK)
+    assert Path(lock.removesuffix(LOCKED)) == repo / ".git" / "index.lock"
+    assert _state(repo) == before
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="there no signal ends a program")
+def test_a_git_that_is_killed_ends_the_start_and_names_its_lock(repo: Path) -> None:
+    _ahead(repo, "app.lock")
+    _ignore(repo, "app.lock")
+    _write(repo, "app.lock", "mine\n")
+    before = _state(repo)
+    lock, monitor = repo / ".git" / "index.lock", _write(repo, ".git/monitor", "#!/bin/sh\nprintf 't\\0/\\0'\n")
+    monitor.chmod(0o755)
+    _run(repo, "config", "core.fsmonitor", str(monitor))
+    _run(repo, "update-index", "--fsmonitor")
+    once = f"[ -e '{lock}' ] && mkdir '{lock}.seen' && kill -9 $PPID"  # Git asks it while it holds the lock
+    monitor.write_text(monitor.read_text(encoding="utf-8").replace("\n", f"\n{once}\n", 1), encoding="utf-8")
+
+    with pytest.raises(work.WorkError, match="git switch") as caught:
+        _start(repo)
+
+    assert str(caught.value).endswith(f"{lock}{LOCKED}; {HOOK}")
+    assert _state(repo) == before
+
+
+@pytest.mark.parametrize("slow_twice", [False, True])
+def test_a_way_back_that_runs_out_of_time_says_that_a_hook_may_run(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, slow_twice: bool,
+) -> None:
+    _ahead(repo, "new.py")
+    before = _state(repo)
+    git = work._git
+
+    def slow(folder: Path, *args: str, **kwargs: str) -> str:
+        done = git(folder, *args, **kwargs)
+        if args[0] == "switch" and (slow_twice or args[-1] == "main"):
+            raise _too_slow(folder, *args)
+        return done
+
+    def full_disk(*_args: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(work, "_git", slow)
+    monkeypatch.setattr(work, "_save_tasks", full_disk)
+
+    with pytest.raises(work.WorkError) as caught:
+        _start(repo)
+
+    assert str(caught.value) == f"{'could not run git switch' if slow_twice else 'disk full'}; {HOOK}"
+    assert _state(repo) == before
+
+
+def test_the_command_prints_what_stays_before_the_interrupt_ends_it(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _ahead(repo, "new.py")
+    git = work._git
+
+    def interrupted(folder: Path, *args: str, **kwargs: str) -> str:
+        if args[0] == "switch":
+            _write(repo, "new.py", "half of")
+            raise KeyboardInterrupt
+        return git(folder, *args, **kwargs)
+
+    monkeypatch.setattr(work, "_git", interrupted)
+
+    with pytest.raises(KeyboardInterrupt):
+        work.main(["start", "--project", str(repo), "--summary", "Change", "--session", "chat-a", "--path", "app.py"])
+
+    assert capsys.readouterr().err == f"{HALF_WAY}\n"
+
+
+def test_an_interrupt_during_the_look_for_a_lock_keeps_what_else_stays(
+    repo: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _ahead(repo, "new.py")
+    git, looks = work._git, []
+
+    def interrupted(folder: Path, *args: str, **kwargs: str) -> str:
+        if args[0] == "switch":
+            _write(repo, "new.py", "half of")
+            raise KeyboardInterrupt
+        if args[-1] == "index.lock" and not looks:
+            looks.append(args)
+            raise KeyboardInterrupt
+        return git(folder, *args, **kwargs)
+
+    monkeypatch.setattr(work, "_git", interrupted)
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        _start(repo)
+
+    assert looks and caught.value.__notes__ == [HALF_WAY]
 
 
 def test_an_interrupt_after_git_refused_the_switch_ends_the_start(
@@ -478,6 +676,15 @@ def test_an_interrupt_after_the_record_is_written_leaves_the_task(
     assert (Path(task.worktree) / "new.py").exists()
 
 
+def test_a_look_for_changes_writes_nothing(repo: Path) -> None:
+    os.utime(repo / "app.py", (1, 1))  # Git could note the new time in the index
+    index = repo / ".git" / "index"
+    before = index.read_bytes()
+
+    assert not work._working_tree_dirty(work.repository_for(repo))
+    assert index.read_bytes() == before
+
+
 def test_a_checkout_that_cannot_be_looked_at_may_have_changes(
     repo: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -487,6 +694,7 @@ def test_a_checkout_that_cannot_be_looked_at_may_have_changes(
     def full_disk(folder: Path, *args: str, **kwargs: str) -> str:
         if args[0] == "switch":
             monkeypatch.setattr(work, "_working_tree_dirty", lambda _repo: git(folder, "no-such-command"))
+            _write(repo, ".git/index.lock", "")
             raise work.WorkError("no space left")
         return git(folder, *args, **kwargs)
 
@@ -495,7 +703,9 @@ def test_a_checkout_that_cannot_be_looked_at_may_have_changes(
     with pytest.raises(work.WorkError) as caught:
         _start(repo)
 
-    assert str(caught.value) == f"no space left; {HALF_WAY}"
+    problem, half_way, lock = str(caught.value).split("; ")
+    assert (problem, half_way) == ("no space left", HALF_WAY)
+    assert Path(lock.removesuffix(LOCKED)) == repo / ".git" / "index.lock"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="there a filter keeps its folder until it ends")
@@ -513,7 +723,7 @@ def test_a_worktree_that_git_had_no_time_to_finish_is_removed(
 
     monkeypatch.setattr(work.subprocess, "run", hurried)
 
-    with pytest.raises(work.WorkError, match="timed out after 1.5 seconds$"):
+    with pytest.raises(work.WorkError, match=f"timed out after 1.5 seconds; {HOOK}$"):
         _start(repo, worktree_mode="always")
 
     assert _state(repo) == before

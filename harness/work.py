@@ -129,7 +129,8 @@ def _git(
         stdout, stderr = stdout.decode("utf-8", errors), stderr.decode("utf-8", "replace")
     if result.returncode != 0:
         detail = stderr.strip() or stdout.strip() or f"exit {result.returncode}"
-        raise WorkError(f"git {' '.join(args)} failed: {detail}")
+        killed = subprocess.CalledProcessError(result.returncode, result.args) if result.returncode < 0 else None
+        raise WorkError(f"git {' '.join(args)} failed: {detail}") from killed
     return stdout if names else stdout.strip()
 
 
@@ -423,7 +424,8 @@ def _write_plan(task: Task, base_note: str | None = None) -> None:
 
 
 def _working_tree_dirty(repo: Repository) -> bool:
-    return bool(_git(repo.root, "status", "--porcelain=v1", "--untracked-files=all"))
+    # Without the optional lock it needs no space on a full disk, and no other Git program waits for it.
+    return bool(_git(repo.root, "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"))
 
 
 def uncommitted(folder: Path, lost: Collection[str], pathspecs: Iterable[str] = ()) -> dict[str, bool]:
@@ -581,6 +583,14 @@ def _remove_worktree(repo: Repository, worktree: Path) -> None:
         shutil.rmtree(worktree, ignore_errors=True)  # Git refuses a folder that is not complete
 
 
+def _was_stopped(exc: BaseException) -> bool:
+    """Whether Git ran out of time or was killed, and only Git: a hook that it ran goes on."""
+    return isinstance(exc.__cause__, subprocess.SubprocessError)
+
+
+_HOOK_LEFT = "a hook that Git ran may still be running"
+
+
 def _may_have_changes(repo: Repository) -> bool:
     try:
         return _working_tree_dirty(repo)
@@ -596,11 +606,14 @@ def _undo(repo: Repository, branch: str, worktree: Path | None) -> list[str]:
     """
     if any(task.branch == branch for task in _load_tasks(repo)):  # interrupted after that: the task has started
         return []
+    hook_left = False
     if worktree is not None:
         _remove_worktree(repo, worktree)
     elif _is_on(repo, branch):
-        with contextlib.suppress(WorkError):  # a hook can fail after this switch as well
+        try:
             _git(repo.root, "switch", "--no-overwrite-ignore", repo.current_branch)
+        except WorkError as exc:  # a hook can fail after this switch as well
+            hook_left = _was_stopped(exc)
     with contextlib.suppress(WorkError):
         _git(repo.root, "branch", "-D", branch)
     stays = [f"{worktree} could not be removed"] if worktree is not None and worktree.exists() else []
@@ -610,12 +623,29 @@ def _undo(repo: Repository, branch: str, worktree: Path | None) -> list[str]:
         stays.append(f"the branch {branch}, which has no task, could not be removed")
     if worktree is None and _may_have_changes(repo):  # it had none before, but someone can have changed a file since
         stays.append("it may have stopped half-way: `git status` shows changes in the checkout")
-    return stays
+    return [*stays, _HOOK_LEFT] if hook_left else stays
+
+
+def _lock_left(repo: Repository) -> list[str]:
+    """The lock of a Git that was stopped, or of one that is still running."""
+    with contextlib.suppress(WorkError):
+        lock = _git(repo.root, "rev-parse", "--path-format=absolute", "--git-path", "index.lock")
+        if os.path.exists(lock):
+            return [f"{lock} is there: remove it if no other Git program is running"]
+    return []
 
 
 def _abandon(repo: Repository, branch: str, worktree: Path | None, exc: BaseException) -> NoReturn:
     """Undo the start that ``exc`` ended, and raise that again together with what stays."""
-    stays = _undo(repo, branch, worktree)
+    stays = [f"undoing it was interrupted: the branch {branch} and files in {worktree or repo.root} may stay"]
+    for _ in range(3):
+        with contextlib.suppress(KeyboardInterrupt):  # pressed again: the undoing goes on
+            stays = _undo(repo, branch, worktree)
+            if worktree is None:
+                stays = [*stays, *_lock_left(repo)]
+            break
+    if _was_stopped(exc) and _HOOK_LEFT not in stays:
+        stays.append(_HOOK_LEFT)
     if stays and isinstance(exc, Exception):
         raise WorkError("; ".join([str(exc), *stays])) from exc
     for text in stays:  # of an interrupt
@@ -642,8 +672,8 @@ def _switch(repo: Repository, branch: str, sha: str) -> list[str]:
     try:
         _git(repo.root, "branch", branch, sha)  # `switch -c` would create it after it changed the files
         _git(repo.root, "switch", "--no-overwrite-ignore", branch)
-    except WorkError:
-        if not (_is_on(repo, branch) or _may_have_changes(repo)):  # Git refused
+    except WorkError as exc:
+        if not (_was_stopped(exc) or _is_on(repo, branch) or _may_have_changes(repo)):  # Git refused
             in_the_way = _files_in_the_way(repo.root, changes, recurse, refused=True)
         if not in_the_way:
             raise
@@ -1041,6 +1071,11 @@ def main(argv: list[str] | None = None) -> int:
     except WorkError as exc:
         print(f"status: error\nsummary: {exc}\nnext_actions: correct the reported condition and retry\nartifacts:", file=sys.stderr)
         return 2
+    except KeyboardInterrupt as exc:
+        if not hasattr(exc, "__notes__"):
+            raise
+        print("\n".join(exc.__notes__), file=sys.stderr)  # at once: a second one can end the traceback before them
+        raise KeyboardInterrupt from None
     return 0
 
 
