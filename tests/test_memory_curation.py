@@ -85,7 +85,7 @@ def test_curate_rejects_only_exact_duplicate_proposals(tmp_path: Path) -> None:
     memory_store.append_entries(
         [
             {"type": "lesson", "scope": "project", "summary": "Quote Windows paths."},
-            {"type": "lesson", "scope": "project", "summary": "quote windows paths"},
+            {"type": "lesson", "scope": "project", "summary": "quote Windows paths"},
         ],
         directory=directory,
         now=NOW,

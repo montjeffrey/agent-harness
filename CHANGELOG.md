@@ -257,6 +257,13 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 - With automatic refresh on, a graph file that is lost, cut short or damaged
   after a good refresh is reported at every session start. It is built again
   once an hour has passed since that refresh.
+- Curation compares an agent's note with the entries that are already decided,
+  not only with other proposals. One that repeats an accepted entry is rejected
+  as a duplicate. With `{"memory_acceptance": "auto"}`, one that repeats an entry
+  a person rejected or superseded waits for review, after the weekly compaction
+  too. A duplicate differs in nothing but spacing, the capital of its first word
+  and the full stop at the end; a note that differs from an accepted entry only in
+  other marks or capitals, such as `1.5` and `15`, waits as well.
 - `memory_context` shows the stored memory also when curation cannot write the
   store, and says that curation was skipped. An entry with a list or an object as
   its type or scope no longer stops curation.
