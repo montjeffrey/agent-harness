@@ -982,7 +982,8 @@ def project_id_for(project_root: Path) -> str:
     """
     resolved = Path(project_root).resolve()
     slug = re.sub(r"[^a-z0-9]+", "-", resolved.name.lower()).strip("-") or "project"
-    digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:8]
+    # A name may hold a lone surrogate; every other path hashes as plain UTF-8.
+    digest = hashlib.sha256(str(resolved).encode("utf-8", "surrogatepass")).hexdigest()[:8]
     return f"{slug}-{digest}"
 
 

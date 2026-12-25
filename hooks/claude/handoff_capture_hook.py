@@ -32,16 +32,15 @@ def _import_harness():
     root = str(Path(__file__).resolve().parents[2])
     if sys.path[:1] != [root]:
         sys.path.insert(0, root)
-    from harness import context_refresh, handoff
+    from harness import console, context_refresh, handoff
 
-    return handoff, context_refresh
+    return console, handoff, context_refresh
 
 
 def main() -> int:
     try:
-        payload = json.load(sys.stdin)
-        if not isinstance(payload, dict):
-            return 0
+        console, handoff, context_refresh = _import_harness()
+        payload = console.read_event()
         session_id = payload.get("session_id")
         if not isinstance(session_id, str):
             return 0
@@ -49,7 +48,6 @@ def main() -> int:
         root = Path(cwd) if isinstance(cwd, str) and cwd else Path.cwd()
         transcript = payload.get("transcript_path")
         transcript_path = Path(transcript) if isinstance(transcript, str) and transcript else None
-        handoff, context_refresh = _import_harness()
         result = handoff.capture(
             root,
             session_id,

@@ -217,8 +217,8 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
   separator character inside a field no longer splits a record.
 - A note that is not stored as UTF-8 no longer stops the memory commands, and
   keeps its bytes when other notes change.
-- On Windows, `agent-harness-memory` and the session-start hook no longer fail
-  at a character that the code page of a pipe lacks. It is written as `?`.
+- On Windows, `agent-harness-memory` no longer fails at a character that the
+  code page of a pipe lacks. It is written as `?`.
 - A tag stays on one line of the file that `triage template` writes.
 - Project memory in a subdirectory of a repository now stays out of git too.
   Enrolling `apps/web` looked for `.git` in that folder only, so
@@ -242,6 +242,10 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
   as well, as before.
 - The hand-off no longer calls memory or graph files deleted when they were
   only excluded while the session was open.
+- Session start reads its event and prints its messages as UTF-8 whatever a
+  pipe's default encoding is (`harness/console.py`), so a project folder or a
+  note may hold any character on Windows. This covers the memory packet, the
+  hand-off, the graph check, `graph_auto.py` and `graph_query.py`.
 - Semantic search failed after a new install, with "no attribute
   'enable_truncation'": tokenizers 1.0.0 (2026-12-15) removed a method that
   chromadb calls. The `semantic` extra now asks for `tokenizers<1`. Installing

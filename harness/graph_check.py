@@ -34,11 +34,13 @@ Always exits 0 -- a broken graph check must never block a session.
 
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 
-from harness import graph_auto, graph_location, memory_store
+if not __package__:  # run as a script: use the harness this file ships in, not an installed copy
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from harness import console, graph_auto, graph_location, memory_store
 from harness.graph_auto import Decision
 from harness.graph_location import GraphHealth
 from harness.graph_refresh import _quote_for_display
@@ -217,16 +219,14 @@ def check(cwd: Path, *, user_scope: bool = False) -> str | None:
 
 def _cwd_from_stdin() -> Path:
     """The hook payload's `cwd`, or the process's own when it is absent or unusable."""
-    try:
-        cwd = json.load(sys.stdin).get("cwd")
-    except Exception:  # noqa: BLE001 -- undecodable, empty or non-object stdin
-        return Path.cwd()
+    cwd = console.read_event().get("cwd")
     return Path(cwd) if isinstance(cwd, str) and cwd else Path.cwd()
 
 
 def main(argv: list[str] | None = None) -> int:
     """Always returns 0: a session must never be blocked by this check."""
     try:
+        console.utf8_output()
         args = sys.argv[1:] if argv is None else argv
         message = check(_cwd_from_stdin(), user_scope="--user-scope" in args)
         if message:

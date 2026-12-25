@@ -59,8 +59,6 @@ start snapshot, and the line that keeps the store out of git where it is missing
 
 from __future__ import annotations
 
-import io
-import json
 import os
 import sys
 from datetime import datetime, timezone
@@ -660,11 +658,10 @@ def _payload() -> dict:
     stdin both yield {} rather than a blocked read or an exception.
     """
     try:
-        stream = sys.stdin
-        if stream is None or stream.isatty():
-            return {}
-        payload = json.loads(stream.read() or "{}")
-        return payload if isinstance(payload, dict) else {}
+        _harness()
+        from harness import console
+
+        return console.read_event()
     except Exception:  # noqa: BLE001 -- see rule 1 in the module docstring
         return {}
 
@@ -690,10 +687,9 @@ def main(argv: list[str] | None = None) -> int:
         start_daily_telemetry()
         text = emit(root, session_id) + navigation_hint(root) + low_memory_notice()
         if text:
-            # On Windows a character outside the code page of the pipe would
-            # otherwise cost the session the whole text.
-            if isinstance(sys.stdout, io.TextIOWrapper) and sys.stdout.errors == "strict":
-                sys.stdout.reconfigure(errors="replace")
+            from harness import console  # `emit` has put the harness on the path
+
+            console.utf8_output()
             sys.stdout.write(text)
     except Exception:  # noqa: BLE001 -- see rule 1 in the module docstring
         return 0
