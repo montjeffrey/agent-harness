@@ -870,12 +870,14 @@ agent-harness-work diff work-YYYYMMDD-XXXXXXXX
 agent-harness-work finish work-YYYYMMDD-XXXXXXXX --session codex-<chat-id>
 ```
 
-Plans, task state, and external worktrees live under
-`~/.agent-harness/work/<repository-id>/`; the project `.gitignore` is never
-modified. Finishing releases path claims but deliberately does not rebase,
-merge, delete branches, or delete worktrees. Use the matching MCP tools
-(`work_start`, `work_status`, `work_diff`, `work_finish`) when the client has
-the harness server registered.
+Plans, task state and external worktrees live under
+`~/.agent-harness/work/<repository-id>/`, and so does what the session
+hand-off keeps: a list of the commits made in this clone (author, mail address
+and subject), and for each session what it started from and which files came
+from elsewhere. The project `.gitignore` is never modified. Finishing releases
+path claims but deliberately does not rebase, merge, delete branches, or
+delete worktrees. Use the matching MCP tools (`work_start`, `work_status`,
+`work_diff`, `work_finish`) when the client has the harness server registered.
 
 #### Task packets
 
