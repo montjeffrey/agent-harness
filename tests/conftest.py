@@ -94,6 +94,10 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     # The SessionStart hook starts a detached background `collect` once a
     # day; a hook test must not leave one running against its tmp home.
     monkeypatch.setenv("AGENT_HARNESS_TELEMETRY_AUTO", "0")
+    # Enrolling writes to the repository around a project. Git looks no
+    # further up than this, so a checkout that happens to hold the temporary
+    # directory is never found.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
     monkeypatch.setattr(Path, "home", lambda: home)
     return home
 
