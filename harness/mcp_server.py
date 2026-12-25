@@ -490,7 +490,8 @@ def _require_known_project(root: Path, *, explicit: bool) -> None:
 
 
 def _resolve_project(arguments: dict) -> Path:
-    """The project root a tool call targets, with its registry stamp refreshed.
+    """The project root a tool call targets, with its registry stamp refreshed
+    and its git exclusion in place (`memory_store.repair_git_exclude`).
 
     `memory_store.touch_project` only refreshes an already-registered
     project's `last_seen` -- it never enrolls, is a no-op within the same
@@ -506,7 +507,8 @@ def _resolve_project(arguments: dict) -> Path:
     _require_known_project(root, explicit=bool(arguments.get("project")))
     try:
         memory_store.touch_project(root)
-    except Exception:  # noqa: BLE001 -- registry upkeep must never fail a tool call
+        memory_store.repair_git_exclude(root)
+    except Exception:  # noqa: BLE001 -- upkeep must never fail a tool call
         pass
     return root
 

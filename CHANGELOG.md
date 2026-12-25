@@ -195,6 +195,28 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 
 ### Fixed
 
+- Project memory in a subdirectory of a repository now stays out of git too.
+  Enrolling `apps/web` looked for `.git` in that folder only, so
+  `.agent-harness/` was listed by `git status`. A project enrolled earlier
+  gets the missing line at its next session start, memory tool call or memory
+  command; memory that git already tracks is reported and left alone, as
+  before. For the project's `graphify-out/` run `agent-harness-enroll` again.
+- Where git gives no answer about the repository around a project, a plain
+  clone still gets the line for the memory. A line that has to be left out for
+  that reason, as in a linked worktree or a submodule, is now reported by
+  `agent-harness-enroll` and `agent-harness-memory init`; before, it was left
+  out without a word. Enroll then exits with 1, as after any other step it
+  could not finish. An exclude file that is not UTF-8 no longer stops the two,
+  and a line that git does not apply, such as an indented one, no longer counts
+  as present. `agent-harness-doctor` names the repository around a
+  subdirectory.
+- What git tracks is now looked up in the repository around the project even
+  where the environment names another one (`GIT_DIR`), ends git's search early
+  (`GIT_CEILING_DIRECTORIES`) or changes how it reads paths
+  (`GIT_LITERAL_PATHSPECS`). A repository that the environment names is asked
+  as well, as before.
+- The hand-off no longer calls memory or graph files deleted when they were
+  only excluded while the session was open.
 - Semantic search failed after a new install, with "no attribute
   'enable_truncation'": tokenizers 1.0.0 (2026-12-15) removed a method that
   chromadb calls. The `semantic` extra now asks for `tokenizers<1`. Installing

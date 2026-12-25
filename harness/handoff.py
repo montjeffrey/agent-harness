@@ -235,8 +235,24 @@ class FileChange:
     status: str  # "A" added, "D" deleted, "M" modified
 
 
-def tree_changes(root: Path, start_tree: str, end_tree: str) -> list[FileChange] | None:
-    """Per-file changes between two snapshot trees, or None if git failed."""
+# What the harness writes beside a project and lists in the repository's `info/exclude`.
+_EXCLUDED = frozenset(line.rstrip("/") for line in (memory_store.EXCLUDE_LINE, memory_store.GRAPH_EXCLUDE_LINE))
+
+
+def _left_out(root: Path, path: str) -> bool:
+    """Whether a file that is missing from the later of two snapshots is still
+    there: git was told to leave it out in between, and nobody deleted it."""
+    if path.startswith('"'):  # git's quotes around a name that is not plain ASCII
+        raw = path[1:-1].encode("utf-8").decode("unicode_escape").encode("latin-1")
+        path = raw.decode("utf-8", "surrogateescape")
+    return not _EXCLUDED.isdisjoint(path.split("/")) and os.path.lexists(root / path)
+
+
+def tree_changes(
+    root: Path, start_tree: str, end_tree: str, start_head: str | None = None
+) -> list[FileChange] | None:
+    """Per-file changes between two snapshot trees, or None if git failed.
+    `start_head` is the commit that was checked out at the first one."""
     if start_tree == end_tree:
         return []
     numstat = _git(root, "diff", "--numstat", "--no-renames", start_tree, end_tree)
@@ -248,12 +264,18 @@ def tree_changes(root: Path, start_tree: str, end_tree: str) -> list[FileChange]
         parts = line.split("\t", 1)
         if len(parts) == 2:
             status[parts[1]] = parts[0][:1]
+    left_out = {path for path, change in status.items() if change == "D" and _left_out(root, path)}
+    if left_out and start_head:  # what that commit held was taken out of git, which is a change
+        held = _git(root, "diff", "--name-only", "--no-renames", "--diff-filter=D", start_head, end_tree)
+        left_out.difference_update((held or "").splitlines())
     out = []
     for line in numstat.splitlines():
         parts = line.split("\t", 2)
         if len(parts) != 3:
             continue
         a, d, path = parts
+        if path in left_out:
+            continue
         out.append(
             FileChange(
                 path=path,
@@ -601,7 +623,7 @@ def _capture(project_root, session_id, transcript_path, last_message, now, resul
     if start_tree:
         end_tree = snapshot_tree(repo.root)
         if end_tree:
-            changes = tree_changes(repo.root, start_tree, end_tree)
+            changes = tree_changes(repo.root, start_tree, end_tree, state.get("start_head"))
 
     entries = build_entries(
         session_id,

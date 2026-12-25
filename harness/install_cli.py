@@ -362,7 +362,7 @@ def _describe_graph_exclude(exclude: memory_store.ExcludeResult) -> str | None:
     to say (not a git repository)."""
     line = memory_store.GRAPH_EXCLUDE_LINE
     if exclude.status == "added":
-        return f".git/info/exclude: added {line}"
+        return f".git/info/exclude: added {exclude.line}"
     if exclude.status == "present":
         return ".git/info/exclude: unchanged"
     if exclude.status == "tracked":

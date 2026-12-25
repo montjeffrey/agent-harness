@@ -33,10 +33,10 @@ from pathlib import Path
 HARNESS_ROOT = Path(__file__).resolve().parent.parent
 
 try:
-    from harness import config_validation
+    from harness import config_validation, graph_location
 except ImportError:  # running as `python harness/doctor.py`, not `-m harness.doctor`
     sys.path.insert(0, str(HARNESS_ROOT))
-    from harness import config_validation
+    from harness import config_validation, graph_location
 DEFAULT_CONFIG_PATH = Path.home() / ".agent-harness" / "config.json"
 DEFAULT_TELEMETRY_DIR = Path.home() / ".agent-harness" / "telemetry"
 
@@ -880,8 +880,11 @@ def check_project(project_dir: Path) -> list[CheckResult]:
         return results
     results.append(CheckResult("PASS", "project dir", str(project_dir)))
 
-    if (project_dir / ".git").exists():
+    checkout = graph_location.find_repo_root(project_dir)
+    if checkout == project_dir:
         results.append(CheckResult("INFO", "project git", "is a git repository"))
+    elif checkout is not None:
+        results.append(CheckResult("INFO", "project git", f"is inside the git repository {checkout}"))
     else:
         results.append(CheckResult(
             "INFO", "project git",
