@@ -97,7 +97,7 @@ def test_the_hook_auto_curates_a_verifiable_document_pointer(project: Path) -> N
     [entry] = list(memory_store.iter_entries(memory_store.project_memory_dir(project)))
 
     assert entry["status"] == "accepted"
-    assert "auto-accepted 1 verified document pointer" in text
+    assert "auto-accepted 1 unchanged document pointer" in text
 
 
 def test_the_hook_is_silent_in_an_unenrolled_project(tmp_path: Path) -> None:
@@ -392,7 +392,7 @@ def test_memory_context_auto_curates_a_verifiable_document_pointer(project: Path
     [entry] = list(memory_store.iter_entries(memory_store.project_memory_dir(project)))
 
     assert entry["status"] == "accepted"
-    assert "auto-accepted 1 verified document pointer" in out
+    assert "auto-accepted 1 unchanged document pointer" in out
 
 
 def test_memory_context_tool_honours_max_chars(project: Path) -> None:
