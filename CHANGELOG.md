@@ -196,6 +196,12 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 
 ### Fixed
 
+- A note saved after a half-written line is stored on a line of its own, and a
+  separator character inside a field no longer splits a record.
+- A note that is not stored as UTF-8 no longer stops the memory commands, and
+  keeps its bytes when other notes change.
+- On Windows, `agent-harness-memory` and the session-start hook no longer fail
+  at a character that the code page of a pipe lacks. It is written as `?`.
 - A tag stays on one line of the file that `triage template` writes.
 - Project memory in a subdirectory of a repository now stays out of git too.
   Enrolling `apps/web` looked for `.git` in that folder only, so

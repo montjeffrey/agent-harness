@@ -152,7 +152,10 @@ def locate_entry(directory: Path, entry_id: str) -> tuple[list[str], int, dict]:
 
 
 def _find_line(lines: Sequence[str], entry_id: str) -> int | None:
-    """Index of the schema-valid line carrying `entry_id`, or None."""
+    """Index of the schema-valid line carrying `entry_id`, or None.
+
+    Raises ValueError for an entry that cannot be saved again without a loss.
+    """
     for index, line in enumerate(lines):
         try:
             rec = json.loads(line)
@@ -163,6 +166,11 @@ def _find_line(lines: Sequence[str], entry_id: str) -> int | None:
         if rec.get("schema") != memory_store.SCHEMA_VERSION:
             continue
         if rec.get("id") == entry_id:
+            if not memory_store.is_utf8(line):
+                raise ValueError(
+                    f"{entry_id} holds bytes that are not UTF-8 and would be lost; "
+                    f"correct its line in inbox.jsonl first"
+                )
             return index
     return None
 
@@ -437,13 +445,13 @@ def apply_reviews(
                     f"may transition each entry only once"
                 )
             seen.add(decision.entry_id)
-            index = _find_line(lines, decision.entry_id)
-            if index is None:
-                raise LookupError(
-                    f"no entry with id {decision.entry_id!r} in this memory store{where}"
-                )
-            original = json.loads(lines[index])
             try:
+                index = _find_line(lines, decision.entry_id)
+                if index is None:
+                    raise LookupError(
+                        f"no entry with id {decision.entry_id!r} in this memory store{where}"
+                    )
+                original = json.loads(lines[index])
                 updated, created = _plan_transition(
                     original, decision.action,
                     summary=decision.summary, note=decision.note,
