@@ -35,6 +35,10 @@ from collections import defaultdict
 from pathlib import Path
 from typing import NamedTuple
 
+if not __package__:  # run as a script: use the harness this file ships in, not an installed copy
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from harness.console import utf8_output as _utf8_stdout
 from harness.graph_location import find_graph_in_repo
 
 MAX_ROWS = 60
@@ -753,6 +757,7 @@ def run(argv: list[str]) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _utf8_stdout()  # labels come from source and documents and may hold any character
     try:
         lines = run(sys.argv[1:] if argv is None else argv)
     except SystemExit as exc:
@@ -762,24 +767,9 @@ def main(argv: list[str] | None = None) -> int:
             print(exc.code, file=sys.stderr)
             return 1
         return exc.code if isinstance(exc.code, int) else 1
-    _utf8_stdout()
     for line in lines:
         print(line)
     return 0
-
-
-def _utf8_stdout() -> None:
-    """Labels come from source and documents and may hold any character; a
-    piped stdout on Windows defaults to the ANSI code page, where `print`
-    raises on the first one outside it. Graph rows are read by agents, so
-    they are written as UTF-8 whatever the pipe's default is."""
-    encoding = (getattr(sys.stdout, "encoding", None) or "").lower().replace("-", "")
-    reconfigure = getattr(sys.stdout, "reconfigure", None)
-    if encoding != "utf8" and reconfigure is not None:
-        try:
-            reconfigure(encoding="utf-8")
-        except (ValueError, OSError):
-            pass  # a detached or closed stream: print as it is rather than not at all
 
 
 if __name__ == "__main__":

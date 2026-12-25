@@ -67,8 +67,12 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
+if not __package__:  # run as a script: use the harness this file ships in, not an installed copy
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from harness import (
     atomicwrite,
+    console,
     graph_location,
     graph_refresh,
     memory_store,
@@ -936,6 +940,7 @@ def _set_switch(turn_on: bool) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    console.utf8_output()
     parser = argparse.ArgumentParser(description="Local-only background refresh of the code graph.")
     parser.add_argument("action", choices=("run", "request", "enable", "disable", "status"))
     parser.add_argument("repo_root", type=Path, nargs="?")
