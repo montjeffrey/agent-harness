@@ -139,6 +139,102 @@ def test_ignored_files_of_every_shape_are_kept(repo: Path, committed: str, kept:
     assert (repo / kept).read_text(encoding="utf-8") == "mine\n"
 
 
+@pytest.mark.parametrize(
+    ("committed", "own"), [(".env", ".ENV"), ("lib/caf\u00e9", "lib/CAFE\u0301")], ids=["capitals", "accent"],
+)
+def test_an_ignored_file_with_the_name_in_another_spelling_is_kept(repo: Path, committed: str, own: str) -> None:
+    _ahead(repo, committed)
+    _ignore(repo, ".env", ".ENV", "lib")
+    mine = _write(repo, own, "mine\n")
+    one_file = (repo / committed).exists()
+
+    task, choice = _start(repo)
+
+    assert mine.read_text(encoding="utf-8") == "mine\n"
+    assert (task.worktree == str(repo)) is not one_file
+    assert choice.note.endswith(f"{IN_THE_WAY}: {committed}") is one_file
+
+
+@pytest.mark.parametrize("own", [False, True], ids=["free", "in the way"])
+def test_a_name_is_found_on_the_disk_under_any_locale(repo: Path, own: bool) -> None:
+    _ahead(repo, "caf\u00e9")
+    _ignore(repo, "caf*")
+    if own:
+        _write(repo, "caf\u00e9", "mine\n")
+    ascii_names = {**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"}
+
+    started = subprocess.run(
+        [sys.executable, "-m", "harness.work", "start", "--summary", "x", "--session", "s", "--path", "app.py", "--project", str(repo)],
+        cwd=Path(work.__file__).parents[1], env=ascii_names, capture_output=True, check=False,
+    )
+
+    assert started.returncode == 0, started.stderr
+    assert (f"{IN_THE_WAY}: caf\u00e9".encode() in started.stdout) is own
+    assert ((repo / "caf\u00e9").read_text(encoding="utf-8") == "mine\n") is own
+
+
+def test_a_tracked_file_whose_name_changes_only_in_capitals_is_not_in_the_way(repo: Path) -> None:
+    before = _commit(repo, "a readme", "docs/readme")
+    _run(repo, "mv", "docs/readme", "docs/README")
+    _run(repo, "commit", "-q", "-m", "another name")
+    tip = _run(repo, "rev-parse", "HEAD")
+    _run(repo, "reset", "-q", "--hard", before)
+
+    task, choice = _start(repo, base=tip)
+
+    _expect(repo, task, choice, None)
+    assert os.listdir(repo / "docs") == ["README"] and _run(repo, "status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("own", ["a repository", "a name in other capitals", "a folder that cannot be read"])
+def test_what_git_does_not_list_in_a_folder_of_tracked_files_is_kept(repo: Path, own: str) -> None:
+    before = _commit(repo, "a folder", "part/env")
+    _run(repo, "rm", "-q", "-r", "part")
+    tip = _commit(repo, "a file", "part")
+    _run(repo, "reset", "-q", "--hard", before)
+    if own == "a repository":
+        _run(repo / "part", "init", "-q")
+        mine = repo / "part" / ".git" / "HEAD"
+    elif own == "a name in other capitals":
+        if (repo / "PART").exists():
+            pytest.skip("this disk ignores capitals")
+        _run(repo, "config", "core.ignorecase", "true")
+        mine = _write(repo, "part/ENV", "mine\n")
+    else:
+        mine = repo / "part" / "closed"
+        mine.mkdir(mode=0)
+        if os.access(mine, os.R_OK):
+            pytest.skip("needs a folder that cannot be read")
+    assert _run(repo, "ls-files", "--others") == ""
+
+    task, choice = _start(repo, base=tip)
+
+    assert mine.exists()
+    _expect(repo, task, choice, "part")
+
+
+@pytest.mark.skipif(sys.platform in ("win32", "darwin"), reason="needs a very long path")
+def test_a_folder_of_any_depth_is_looked_through(repo: Path) -> None:
+    before = _commit(repo, "a folder", "part/env")
+    _run(repo, "rm", "-q", "-r", "part")
+    tip = _commit(repo, "a file", "part")
+    _run(repo, "reset", "-q", "--hard", before)
+    _ignore(repo, "mine")
+    folder = repo / "part"
+    try:
+        for _ in range(sys.getrecursionlimit()):
+            folder /= "d"
+            folder.mkdir()
+        (folder / "mine").write_text("mine\n", encoding="utf-8")
+
+        task, choice = _start(repo, base=tip)
+
+        assert (folder / "mine").exists()
+        _expect(repo, task, choice, "part")
+    finally:  # too deep for the cleanup of old test folders
+        subprocess.run(["rm", "-rf", str(repo / "part")], check=True)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="needs symbolic links")
 def test_an_ignored_symbolic_link_where_the_commit_has_a_folder_is_kept(repo: Path, tmp_path: Path) -> None:
     _ahead(repo, "link/file")
@@ -370,9 +466,6 @@ def test_an_interrupted_start_leaves_no_branch(
     repo: Path, monkeypatch: pytest.MonkeyPatch, command: str, worktree_mode: str, done: bool,
 ) -> None:
     _ahead(repo, "new.py")
-    if not done:  # a file in the way is then no reason to go on
-        _ignore(repo, "new.py")
-        _write(repo, "new.py", "mine\n")
     before = _state(repo)
     git = work._git
 
@@ -500,8 +593,6 @@ def test_a_git_that_runs_out_of_time_ends_the_start_and_names_its_lock(
     repo: Path, monkeypatch: pytest.MonkeyPatch, worktree_mode: str,
 ) -> None:
     _ahead(repo, "app.lock")
-    _ignore(repo, "app.lock")
-    _write(repo, "app.lock", "mine\n")
     before = _state(repo)
     git = work._git
 
@@ -525,8 +616,6 @@ def test_a_git_that_runs_out_of_time_ends_the_start_and_names_its_lock(
 @pytest.mark.skipif(sys.platform == "win32", reason="there no signal ends a program")
 def test_a_git_that_is_killed_ends_the_start_and_names_its_lock(repo: Path) -> None:
     _ahead(repo, "app.lock")
-    _ignore(repo, "app.lock")
-    _write(repo, "app.lock", "mine\n")
     before = _state(repo)
     lock, monitor = repo / ".git" / "index.lock", _write(repo, ".git/monitor", "#!/bin/sh\nprintf 't\\0/\\0'\n")
     monitor.chmod(0o755)
@@ -610,30 +699,6 @@ def test_an_interrupt_during_the_look_for_a_lock_keeps_what_else_stays(
         _start(repo)
 
     assert looks and caught.value.__notes__ == [HALF_WAY]
-
-
-def test_an_interrupt_after_git_refused_the_switch_ends_the_start(
-    repo: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _ahead(repo, "app.lock")
-    _ignore(repo, "app.lock")
-    _write(repo, "app.lock", "mine\n")
-    before = _state(repo)
-    git, stopped = work._git, []
-
-    def interrupted(folder: Path, *args: str, **kwargs: str) -> str:
-        if args[:2] == ("branch", "-D") and not stopped:
-            stopped.append(args)
-            raise KeyboardInterrupt
-        return git(folder, *args, **kwargs)
-
-    monkeypatch.setattr(work, "_git", interrupted)
-
-    with pytest.raises(KeyboardInterrupt):
-        _start(repo)
-
-    assert _state(repo) == before
-    assert len(_run(repo, "worktree", "list").splitlines()) == 1
 
 
 @pytest.mark.parametrize("worktree_mode", ["always", "never"])
@@ -828,6 +893,7 @@ LAYOUTS: dict[str, dict[str, str]] = {
     "folder with a folder lib.py": {"lib/lib.py/part": "text"},
     "folder with in": {"lib/keep": "text", "lib/in": SUBMODULE + "in 1"},
     "lib 1": {"lib": SUBMODULE + "lib 1"},
+    "lib 1 and a file": {"lib": SUBMODULE + "lib 1", "file": "text"},
     "lib 2": {"lib": SUBMODULE + "lib 2"},
     "lib 1 with in": {"lib": SUBMODULE + "lib 3"},
     "lib 1 with newer in": {"lib": SUBMODULE + "lib 4"},
@@ -894,15 +960,13 @@ def layouts(tmp_path_factory: pytest.TempPathFactory) -> dict[str, tuple[Path, s
     [
         # A file or folder of the new commit where the submodule was.
         ("lib 1", "file", False, "lib/env", "lib"),
-        ("lib 1", "file", False, "", None),
+        ("lib 1", "file", False, "", "lib"),
         ("lib 1", "folder with env", False, "lib/env", "lib/env"),
         ("lib 1", "folder with env", False, "lib/other", None),
         ("lib 1", "folder with a file in", False, "lib/in/env", "lib/in"),
         ("lib 1", "folder with a file in", False, "lib/other", None),
         ("lib 1 with in", "file", False, "lib/in/env", "lib"),
-        ("lib 1 with in", "folder with a file in", True, "lib/in/env", "lib/in"),
         ("folder with in", "file", False, "lib/in/env", "lib"),
-        ("folder with in", "file", False, "", None),
         # A new submodule needs a folder where a file stands.
         ("nothing", "lib 1", False, "lib", "lib"),
         ("lib 1", "folder with in", False, "lib/in", "lib/in"),
@@ -911,24 +975,23 @@ def layouts(tmp_path_factory: pytest.TempPathFactory) -> dict[str, tuple[Path, s
         ("lib 1", "lib 2", False, "lib", "lib"),
         ("lib 1", "nothing", False, "lib", None),
         ("lib 1 with in", "file", False, "lib/in", "lib"),
-        ("lib 1 with in", "lib 1 with newer in", True, "lib/in", "lib/in"),
         # What the submodule tracked is untracked to Git once the submodule is gone.
         ("lib 1", "folder with lib.py", False, "", "lib/lib.py"),
         ("lib 1", "folder with a folder lib.py", False, "", "lib/lib.py"),
         # No submodule any more: its folder stays when it holds something.
         ("lib 1", "nothing", False, "lib/env", None),
-        ("lib 1", "nothing", True, "lib/env", None),
-        # Another commit of the submodule: only submodule.recurse touches its files.
+        # Another commit of the submodule, or one that was not there: its folder stays as it is.
         ("lib 1", "lib 2", False, "lib/env", None),
-        ("lib 1", "lib 2", True, "lib/env", "lib/env"),
-        ("lib 1", "lib 2", True, "lib/other", None),
-        ("lib 1 with in", "lib 1 with newer in", True, "lib/in/env", "lib/in/env"),
-        # A submodule that was not there.
         ("nothing", "lib 1", False, "lib/lib.py", None),
+        # Under submodule.recurse Git changes the files in it too, and some by force.
+        ("lib 1", "lib 2", True, "lib/env", "lib"),
+        ("lib 1", "lib 2", True, "lib/lib.py", "lib"),
+        ("lib 1", "nothing", True, "lib/env", "lib"),
+        ("lib 1", "lib 1 and a file", True, "lib/env", None),
+        ("lib 1 with in", "lib 1 with newer in", True, "lib/in/env", "lib"),
+        ("lib 1 with in", "lib 1 with newer in", True, "lib/in/in.py", "lib"),
         ("nothing", "lib 1", True, "lib/lib.py", "lib"),
-        ("folder", "lib 1", True, "lib/lib.py", "lib"),
-        ("folder", "lib 1", True, "", None),
-        ("folder with in", "lib 1 with newer in", True, "lib/in/env", "lib"),
+        ("folder", "lib 1", True, "", "lib"),
     ],
 )
 def test_files_in_the_folder_of_a_submodule_are_kept(
@@ -997,7 +1060,7 @@ def _at(layouts: dict[str, tuple[Path, str]], name: str, tmp_path: Path) -> Path
     return repo
 
 
-@pytest.mark.parametrize(("new", "in_the_way"), [("file", "lib"), ("lib 2", None)])
+@pytest.mark.parametrize(("new", "in_the_way"), [("file", "lib"), ("lib 2", "lib")])
 def test_the_history_in_the_folder_of_a_submodule_is_kept(
     layouts: dict[str, tuple[Path, str]], tmp_path: Path, new: str, in_the_way: str | None
 ) -> None:
@@ -1009,15 +1072,27 @@ def test_the_history_in_the_folder_of_a_submodule_is_kept(
 
     task, choice = _start(repo, base=layouts[new][1])
 
-    # Under submodule.recurse Git may move it to the place where it keeps the others.
-    assert any((history / "HEAD").is_file() for history in (repo / "lib" / ".git", repo / ".git" / "modules" / "lib"))
+    assert (repo / "lib" / ".git" / "HEAD").is_file()
     _expect(repo, task, choice, in_the_way)
+
+
+def test_a_submodule_that_a_sparse_checkout_leaves_out_is_kept(layouts: dict[str, tuple[Path, str]], tmp_path: Path) -> None:
+    repo = _at(layouts, "lib 1", tmp_path)
+    _run(repo, "config", "submodule.lib.ignore", "all")
+    _run(repo, "config", "submodule.recurse", "true")
+    _run(repo, "sparse-checkout", "set", "--no-cone", "/*", "!/lib")
+    mine = _write(repo, "lib/lib.py", "mine\n")
+
+    task, choice = _start(repo, base=layouts["lib 1 and a file"][1])
+
+    assert mine.is_file() and mine.read_text(encoding="utf-8") == "mine\n"
+    _expect(repo, task, choice, None)
 
 
 @pytest.mark.parametrize("flag", ["--skip-worktree", "--assume-unchanged"])
 @pytest.mark.parametrize(
     ("new", "stays", "in_the_way"),
-    [("file", True, "lib"), ("folder with lib.py", True, "lib/lib.py"), ("file", False, None), ("lib 2", True, None)],
+    [("file", True, "lib"), ("folder with lib.py", True, "lib/lib.py"), ("file", False, "lib"), ("lib 2", True, None)],
 )
 def test_a_file_of_a_submodule_that_git_was_told_not_to_look_at_is_kept(
     layouts: dict[str, tuple[Path, str]], tmp_path: Path, flag: str, new: str, stays: bool, in_the_way: str | None
@@ -1051,7 +1126,6 @@ def test_files_in_the_folder_of_a_submodule_that_is_not_checked_out_are_kept(
 ) -> None:
     repo = _at(layouts, "lib 1", tmp_path)
     _run(repo, "submodule", "deinit", "-q", "-f", "lib")
-    _run(repo, "config", "submodule.recurse", "true")
     _run(repo, "config", "submodule.lib.ignore", "all")
     mine = repo / "lib" / own
     if own == "env":

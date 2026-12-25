@@ -16,9 +16,11 @@ import argparse
 import contextlib
 import functools
 import hashlib
+import itertools
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import uuid
@@ -458,8 +460,6 @@ _ABSENT, _GITLINK = "000000", "160000"  # modes in a Git tree: no such path, and
 class _Change(NamedTuple):
     old_mode: str
     new_mode: str
-    old_id: str
-    new_id: str
     path: str
 
 
@@ -471,99 +471,74 @@ def _listed(folder: Path, *args: str) -> list[str]:
 def _changes(folder: Path, old: str, new: str) -> list[_Change]:
     """The paths that differ between two commits; a submodule's own settings never hide one."""
     fields = _listed(folder, "diff-tree", "-r", "-z", "--raw", "--no-renames", "--ignore-submodules=none", old, new)
-    return [_Change(*meta.lstrip(":").split()[:4], path) for meta, path in zip(fields[::2], fields[1::2])]
+    return [_Change(*meta.lstrip(":").split()[:2], path) for meta, path in zip(fields[::2], fields[1::2])]
 
 
-def _taken(folder: Path) -> bool:
-    """Whether something else stands in the place of a submodule's folder."""
-    return os.path.islink(folder) or (os.path.exists(folder) and not os.path.isdir(folder))
-
-
-def _every_file(folder: Path) -> set[str]:
-    """The files and links below a folder, and what in it cannot be read; "" is what stands in its place."""
-    if _taken(folder):
-        return {""}
-    found: set[str] = set()
-
-    def unread(error: OSError) -> None:
-        if not isinstance(error, FileNotFoundError):
-            found.add(os.path.relpath(error.filename, folder))
-
-    for where, folders, files in os.walk(folder, onerror=unread):
-        links = [name for name in folders if os.path.islink(os.path.join(where, name))]
-        found.update((Path(where) / name).relative_to(folder).as_posix() for name in files + links)
-    return found
-
-
-def _untracked(folder: Path) -> set[str]:
-    """The files and links that Git does not track there, ignored or not; all of them in a repository inside it."""
-    own: set[str] = set()
-    for path in _listed(folder, "ls-files", "-z", "--others"):
-        own.update([path] if path[-1] != "/" else (path + name for name in _every_file(folder / path)))
-    return own
-
-
-def _own_files(folder: Path) -> set[str]:
-    """What stands in the folder of a submodule, or in its place, and is in none of its commits."""
-    if _taken(folder) or not os.path.exists(folder / ".git"):  # not checked out here
-        return _every_file(folder)
-    changed = ("status", "--porcelain", "-z", "--untracked-files=no", "--ignore-submodules=all", "--no-renames")
+def _holds_more(folder: Path, leaving: set[Path]) -> bool:
+    """Whether a folder holds a file or link that is not ``leaving``, or a folder that cannot be read."""
+    folders = [os.fspath(folder)]
     try:
-        own = _untracked(folder)
-        own.update(entry[3:] for entry in _listed(folder, *changed))
-        tracked = _listed(folder, "ls-files", "-z", "--stage", "-v")
-    except WorkError:  # no repository that can be read
-        return _every_file(folder)
-    for (tag, mode, *_), path in ((meta.split(), path) for meta, _, path in (line.partition("\t") for line in tracked)):
-        if mode == _GITLINK:
-            own.update(f"{path}/{name}" for name in _own_files(folder / path))
-        elif (tag == "S" or tag.islower()) and os.path.lexists(folder / path):
-            own.add(path)  # Git was told not to look at it, so it does not say whether it changed
-    if (folder / ".git").is_dir():  # its whole history
-        own.add(".git")
-    return own
+        while folders:
+            with os.scandir(folders.pop()) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        folders.append(entry.path)
+                    elif Path(entry.path) not in leaving:
+                        return True
+    except OSError:
+        return True
+    return False
 
 
-def _files_in_the_way(folder: Path, changes: list[_Change], recurse: bool, refused: bool = False) -> list[str]:
-    """Where the new commit has something at, above or inside a file or link that no commit has.
+def _files_in_the_way(root: Path, changes: list[_Change], recurse: bool) -> list[str]:
+    """Where a switch to the new commit could replace something that is in no commit.
 
-    Files that Git does not track count, and so do the own files of submodules
-    that leave and what stands in the place of a submodule. Git looks for the
-    first kind itself, but it replaces the others. Under ``submodule.recurse``
-    a submodule that moves or is added gets the files of its commit as well.
-    Once Git has ``refused``, all files of submodules that leave count: to Git
-    they are untracked.
+    The checkout has no changes, so whatever stands where the new commit adds
+    a path is in no commit, except a tracked file that leaves. The disk is
+    asked, because many disks take names that differ in capitals for one.
+    A folder in the place of a file goes with all that is in it, a repository
+    or submodule too. Under ``submodule.recurse`` Git also changes the files of
+    a submodule that differs, and resets those inside it without looking for
+    changes: such a submodule always counts.
     """
-    own = _untracked(folder)
-    for change in changes:
-        if change.old_mode == _GITLINK != change.new_mode:
-            files = (_every_file if refused else _own_files)(folder / change.path)
-            own.update(f"{change.path}/{path}" for path in files)
-        elif change.old_mode == _GITLINK and _taken(folder / change.path):
-            own.add(change.path)
-    own = {path.rstrip("/") for path in own}
-    folders: set[str] = set()
-    for path in own:
-        while (path := path.rpartition("/")[0]) and path not in folders:
-            folders.add(path)
+
+    def on_disk(name: str) -> Path:
+        """The path of a name from Git, which is UTF-8, as Python writes it in this locale."""
+        return root / name.encode("utf-8", "surrogateescape").decode(sys.getfilesystemencoding(), "surrogateescape")
+
+    leaving = {on_disk(change.path) for change in changes if change.new_mode == _ABSENT and change.old_mode != _GITLINK}
+    tracked = set()
+    for path in leaving:
+        with contextlib.suppress(OSError):
+            info = path.lstat()
+            tracked.add((info.st_dev, info.st_ino))
+
+    @functools.cache
+    def standing(at: str) -> str:
+        try:
+            info = on_disk(at).lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return ""
+        except OSError:  # it cannot be looked at
+            return "file"
+        if stat.S_ISDIR(info.st_mode):
+            return "folder"
+        return "" if info.st_ino and (info.st_dev, info.st_ino) in tracked else "file"
 
     found: dict[str, None] = {}
     for change in changes:
+        if recurse and _GITLINK in (change.old_mode, change.new_mode):
+            found[change.path] = None
         if change.old_mode not in (_ABSENT, _GITLINK) or change.new_mode == _ABSENT:
             continue
-        at = change.path
-        if change.old_mode == change.new_mode:  # a submodule at another commit
-            inside = folder / at
-            if recurse and at not in own and os.path.exists(inside / ".git"):
-                with contextlib.suppress(WorkError):  # a commit that is not here: Git refuses to move to it
-                    moved = _files_in_the_way(inside, _changes(inside, change.old_id, change.new_id), recurse)
-                    found.update((f"{at}/{path}", None) for path in moved)
-        elif at in folders and (recurse or change.new_mode != _GITLINK):  # else Git leaves the folder as it is
+        for at in itertools.accumulate(change.path.split("/"), "{}/{}".format):
+            if standing(at) != "folder":
+                break
+        else:  # Git leaves the folder where a submodule goes as it is
+            if change.new_mode == _GITLINK or not _holds_more(on_disk(at), leaving):
+                continue
+        if standing(at):
             found[at] = None
-        while at:  # a file or link can stand where the commit has a folder
-            if at in own:
-                found[at] = None
-            at = at.rpartition("/")[0]
     return list(found)
 
 
@@ -598,6 +573,10 @@ def _may_have_changes(repo: Repository) -> bool:
         return True
 
 
+# No submodule changes in a switch. Without the second option Git empties one that a sparse checkout leaves out.
+_KEEPING = ("--no-overwrite-ignore", "--no-recurse-submodules")
+
+
 def _undo(repo: Repository, branch: str, worktree: Path | None) -> list[str]:
     """Remove the new ``worktree``, or take the checkout back from the new ``branch``, and remove that.
 
@@ -611,7 +590,7 @@ def _undo(repo: Repository, branch: str, worktree: Path | None) -> list[str]:
         _remove_worktree(repo, worktree)
     elif _is_on(repo, branch):
         try:
-            _git(repo.root, "switch", "--no-overwrite-ignore", repo.current_branch)
+            _git(repo.root, "switch", *_KEEPING, repo.current_branch)
         except WorkError as exc:  # a hook can fail after this switch as well
             hook_left = _was_stopped(exc)
     with contextlib.suppress(WorkError):
@@ -654,31 +633,20 @@ def _abandon(repo: Repository, branch: str, worktree: Path | None, exc: BaseExce
 
 
 def _switch(repo: Repository, branch: str, sha: str) -> list[str]:
-    """Create ``branch`` at ``sha`` and switch the checkout to it.
+    """Create ``branch`` at ``sha`` and switch the checkout to it, or return what forbids it.
 
-    Returns what forbids it, if anything; the checkout is then as it was. Git
-    itself refuses, as a whole, a switch that would replace files it does not
-    track, here the ignored ones too; only submodules need a look before.
-    A switch that fails for another reason is for the caller to undo.
+    Git refuses, as a whole, a switch that would replace files that it does not
+    track, here the ignored ones too. It does not see all of them, so the disk
+    is asked first. A switch that fails is for the caller to undo.
     """
     changes = _changes(repo.root, repo.head, sha) if sha != repo.head else []
-    in_the_way: list[str] = []
-    recurse = False
-    if any(_GITLINK in (change.old_mode, change.new_mode) for change in changes):
-        recurse = _git(repo.root, "config", "--type=bool", "--default=false", "--get", "submodule.recurse") == "true"
-        in_the_way = _files_in_the_way(repo.root, changes, recurse)
-    if in_the_way:
-        return in_the_way
-    try:
+    recurse = any(_GITLINK in (change.old_mode, change.new_mode) for change in changes) and (
+        _git(repo.root, "config", "--type=bool", "--default=false", "--get", "submodule.recurse") == "true"
+    )
+    in_the_way = _files_in_the_way(repo.root, changes, recurse)
+    if not in_the_way:
         _git(repo.root, "branch", branch, sha)  # `switch -c` would create it after it changed the files
-        _git(repo.root, "switch", "--no-overwrite-ignore", branch)
-    except WorkError as exc:
-        if not (_was_stopped(exc) or _is_on(repo, branch) or _may_have_changes(repo)):  # Git refused
-            in_the_way = _files_in_the_way(repo.root, changes, recurse, refused=True)
-        if not in_the_way:
-            raise
-        with contextlib.suppress(WorkError):
-            _git(repo.root, "branch", "-D", branch)
+        _git(repo.root, "switch", *_KEEPING, branch)
     return in_the_way
 
 

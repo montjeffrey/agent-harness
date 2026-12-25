@@ -260,7 +260,8 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 - `agent-harness-work start` never replaces a file that Git does not track, such
   as an ignored `.env` that the new base has too. The task then gets a separate
   worktree, and the note names the file. This holds for files in the folders of
-  submodules as well.
+  submodules as well. With `submodule.recurse`, a task whose base changes a
+  submodule always gets one.
 - A start that fails or is interrupted is undone: the checkout goes back to its
   branch, and the new branch and worktree are removed. Where Git cannot do that,
   for example because a hook changed a file, the error says what stays. A
