@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from harness import mcp_server, memory_store, work
+from harness import local_commits, mcp_server, memory_store, work
 
 NOW = datetime(2026, 8, 24, 12, 0, tzinfo=timezone.utc)
 
@@ -413,6 +413,41 @@ def test_finish_still_releases_a_task_whose_branch_is_gone(repo: Path) -> None:
     assert work.list_tasks(repo, active_only=True) == []
 
 
+def test_finish_reads_the_reflog_while_others_can_take_the_lock(
+    repo: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task = work.start(repo, "Change the app value", "sess", ["src/app.py"], now=NOW)
+    final = _commit(repo, "src/app.py", "change the value")
+    repository = work.repository_for(repo)
+    real, free = local_commits.written_here, []
+
+    def written_here(*args):
+        with work._state_lock(repository):  # fails when it is held
+            free.append(True)
+        return real(*args)
+
+    monkeypatch.setattr(local_commits, "written_here", written_here)
+
+    assert work.finish(repo, task.id, "sess", now=NOW).final_sha == final
+    assert free == [True] and final in work.noted_commits(repository)
+
+
+def test_the_newest_commits_are_noted_and_only_when_they_are_new(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(work, "MAX_NOTED_COMMITS", 2)
+    repository = work.repository_for(repo)
+    work.save_session_marker(repository, "sess", {})  # as the hook does before
+    noted = work._noted_path(repository)
+    made = {str(at) * 40: local_commits.Made(at, local_commits.COMMIT, "", ("a", "a@x", "1"), "m") for at in (3, 1, 2)}
+
+    work.note_commits(repository, made)
+    assert [one.at for one in work.noted_commits(repository).values()] == [2, 3]
+
+    noted.write_text(noted.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    before = noted.read_bytes()
+    work.note_commits(repository, made)
+    assert noted.read_bytes() == before
+
+
 def test_records_written_before_final_sha_existed_still_load(repo: Path) -> None:
     task = work.start(repo, "Change application", "codex-chat-a", ["src/app.py"], now=NOW)
     state = work.state_path(work.repository_for(repo))
@@ -439,7 +474,7 @@ def test_cli_finish_reports_the_final_sha(repo: Path, capsys: pytest.CaptureFixt
 # --- helpers the hooks build on --------------------------------------------
 
 
-def test_commit_log_parses_sha_subject_and_files_newest_first(repo: Path) -> None:
+def test_commits_are_listed_newest_first(repo: Path) -> None:
     base = _run(repo, "rev-parse", "HEAD")
     first = _commit(repo, "a.py", "first change")
     (repo / "b.py").write_text("b\n", encoding="utf-8")
@@ -448,21 +483,17 @@ def test_commit_log_parses_sha_subject_and_files_newest_first(repo: Path) -> Non
     _run(repo, "commit", "-m", "second change")
     second = _run(repo, "rev-parse", "HEAD")
 
-    log = work.commit_log(repo, base)
-
-    assert [c.sha for c in log] == [second, first]
-    assert log[0].subject == "second change" and log[0].files == ("b.py", "c.py")
-    assert log[1].files == ("a.py",)
-    assert work.commit_log(repo, base, limit=1) == log[:1]
-    assert work.commit_log(repo, "") == []
+    assert work.commit_ids(repo, base) == [second, first]
+    assert work.commit_ids(repo, base, limit=1) == [second]
+    assert work.commit_ids(repo, "") == []
     assert work.commit_count(repo, base, second) == 2
     assert work.commit_count(repo, "", second) is None
 
 
-def test_commit_log_closes_stdin_like_every_other_git_call(
+def test_reading_commits_closes_stdin_like_every_other_git_call(
     monkeypatch: pytest.MonkeyPatch, repo: Path
 ) -> None:
-    base = _run(repo, "rev-parse", "HEAD")  # before the patch: `_run` is not under test
+    head = _run(repo, "rev-parse", "HEAD")  # before the patch: `_run` is not under test
     calls: list[dict] = []
     real_run = subprocess.run
 
@@ -471,7 +502,7 @@ def test_commit_log_closes_stdin_like_every_other_git_call(
         return real_run(args, **kwargs)
 
     monkeypatch.setattr(work.subprocess, "run", recording_run)
-    work.commit_log(repo, base)
+    work.commit_ids(repo, head)
     assert calls and all(kwargs["stdin"] is subprocess.DEVNULL for kwargs in calls)
 
 
