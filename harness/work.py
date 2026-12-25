@@ -19,7 +19,6 @@ import json
 import os
 import subprocess
 import sys
-import time
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -33,7 +32,6 @@ TASK_PREFIX = "work"
 ACTIVE = "active"
 DONE = "done"
 WORKTREE_MODES = ("auto", "always", "never")
-LOCK_STALE_SECONDS = 300
 
 
 class WorkError(ValueError):
@@ -228,36 +226,21 @@ def _save_tasks(repo: Repository, tasks: list[Task]) -> None:
 def _state_lock(repo: Repository) -> Iterator[None]:
     """Serialize read-check-write task transitions for one repository.
 
-    The lock is deliberately narrow and short-lived.  A stale lock from a
-    killed setup process is recoverable after five minutes; an active lock is
-    an explicit retry condition rather than an unsafe concurrent write.
+    The lock is deliberately narrow and short-lived. The system frees it when
+    its holder ends, so a killed process leaves nothing to recover; an active
+    lock is an explicit retry condition rather than an unsafe concurrent write.
     """
-    directory = state_dir(repo)
-    directory.mkdir(parents=True, exist_ok=True)
-    lock = directory / "tasks.lock"
-    try:
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
+    lock = state_dir(repo) / "tasks.lock"
+    with contextlib.ExitStack() as stack:
+        # Only taking the lock is wrapped: an error of the task change is its own.
         try:
-            age = time.time() - lock.stat().st_mtime
-        except OSError:
-            age = 0
-        if age <= LOCK_STALE_SECONDS:
-            raise WorkError("another task transition is in progress; retry in a moment")
-        try:
-            lock.unlink()
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            held = stack.enter_context(memory_store.held_file(lock))
         except OSError as exc:
-            raise WorkError(f"could not recover stale task lock at {lock}: {exc}") from exc
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(str(os.getpid()))
+            raise WorkError(f"cannot use the task lock at {lock}: {exc.strerror or exc}") from exc
+        if not held:
+            raise WorkError("another task transition is in progress; retry in a moment")
         yield
-    finally:
-        try:
-            lock.unlink()
-        except FileNotFoundError:
-            pass
 
 
 def normalize_paths(paths: list[str]) -> tuple[str, ...]:

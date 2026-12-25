@@ -196,6 +196,8 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 
 ### Fixed
 
+- Two graph refreshes no longer run at once when one ends just as two others
+  begin.
 - A note saved after a half-written line is stored on a line of its own, and a
   separator character inside a field no longer splits a record.
 - A note that is not stored as UTF-8 no longer stops the memory commands, and
@@ -277,6 +279,12 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 
 ### Changed
 
+- Task changes and graph takeover use system locks, which the operating system
+  frees when the holder ends. The lock file of an earlier version, another user
+  or another machine counts for five minutes, that of a graph takeover for 30
+  seconds, and a drive without system locks works as before.
+- A memory write on a drive without file locks fails at once and names the lock
+  file, instead of after 30 seconds with a message about another writer.
 - Notes and their tags keep visible characters only; notes stored earlier are
   cleaned when they are shown. The one joiner or emoji selector that may follow
   a character is kept, and so are signs that are drawn although Unicode calls

@@ -28,7 +28,7 @@ Guarantees:
   with `O_EXCL` and names its worker's process and repository. A lock is live
   while its owner is alive (up to `LOCK_HARD_CAP_SECONDS`), or, when that
   cannot be told, while it is younger than `LOCK_STALE_SECONDS`. A stale lock
-  is replaced only under a second guard file and is never moved. A request
+  is replaced only under a lock on a second file and is never moved. A request
   that finds another repository's refresh running does nothing and is made
   again at a later session start. A failed attempt is not repeated for the
   same HEAD for `RETRY_AFTER_SECONDS`; a successful one is not repeated for
@@ -710,76 +710,59 @@ def _create_lock(lock_path: Path, key: str, now: float, repo_root: Path) -> bool
     return True
 
 
-def _file_stat(path: Path) -> os.stat_result | None:
-    try:
-        return path.stat()
-    except OSError:
-        return None
+def _guard_in_use(guard: Path) -> bool:
+    """Whether another worker made the guard only just now.
 
-
-def _clear_abandoned_guard(guard: Path) -> None:
-    """Remove a takeover guard whose worker died, never one another worker just made.
-
-    Abandoned means its file time is at least `_TAKEOVER_ABANDONED_SECONDS` away
-    from now in either direction (a clock set back or a restored folder can
-    date a guard in the future). The guard is looked at twice and removed only
-    when both looks saw the same file, so one replaced in between survives.
-    """
-    first = _file_stat(guard)
-    if first is None or abs(time.time() - first.st_mtime) < _TAKEOVER_ABANDONED_SECONDS:
-        return
-    second = _file_stat(guard)
-    if second is None or (second.st_mtime_ns, second.st_size) != (first.st_mtime_ns, first.st_size):
-        return
-    with contextlib.suppress(OSError):
-        guard.unlink()
-
-
-def _hold_takeover(guard: Path) -> bool:
-    """Create the takeover guard exclusively.
-
-    A guard left by a worker that died is cleared here, and this attempt still
-    backs off: the next one proceeds.
+    One from before system locks holds it by the file existing, writes nothing
+    into it and is done in a moment, so its age is all there is to go by.
     """
     try:
-        os.close(os.open(guard, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-    except FileExistsError:
-        _clear_abandoned_guard(guard)
+        return abs(time.time() - guard.stat().st_mtime) < _TAKEOVER_ABANDONED_SECONDS
+    except FileNotFoundError:
         return False
-    return True
+
+
+def _takeover_guard(lock_path: Path) -> contextlib.AbstractContextManager[bool]:
+    return memory_store.held_file(lock_path.with_name(lock_path.name + TAKEOVER_SUFFIX), _guard_in_use)
 
 
 def _acquire_lock(lock_path: Path, key: str, now: float, repo_root: Path) -> bool:
     """Create the lock exclusively; replace a stale one under a takeover guard.
 
-    A stale lock is deleted only by the worker holding the guard file, and only
-    after reading the lock again while holding it. The lock is never moved, so
-    one that a rival made live in the meantime is never taken away, whatever
-    the filesystem supports. Whoever loses any step backs off; the worker that
-    holds the live lock is the one that runs.
+    A stale lock is deleted only by the worker holding the guard, and only
+    after reading the lock again while holding it. The guard is a system lock:
+    a worker that stalls while holding it keeps it, and one that dies blocks
+    the others for `_TAKEOVER_ABANDONED_SECONDS` at most. Whoever loses any
+    step backs off; the worker that holds the live lock is the one that runs.
     """
     if _create_lock(lock_path, key, now, repo_root):
         return True
     if _lock_info(lock_path, now) is not None:
         return False
-    guard = lock_path.with_name(lock_path.name + TAKEOVER_SUFFIX)
-    if not _hold_takeover(guard):
-        return False
-    try:
+    with _takeover_guard(lock_path) as held:
+        if not held:
+            return False
+        # First, as the lock may have been released by now. Another worker can make
+        # its own at any moment then, and the unlink below would remove that one.
+        if _create_lock(lock_path, key, now, repo_root):
+            return True
         if _lock_info(lock_path, now) is not None:
             return False
         lock_path.unlink(missing_ok=True)
         return _create_lock(lock_path, key, now, repo_root)
-    finally:
-        with contextlib.suppress(OSError):
-            guard.unlink()
 
 
 def _release_lock(lock_path: Path, started: float) -> None:
-    """Delete the lock only if it still names this worker."""
-    info = _read_json(lock_path)
-    if info is not None and info.get("pid") == os.getpid() and info.get("started_at") == started:
-        lock_path.unlink(missing_ok=True)
+    """Delete the lock only if it still names this worker.
+
+    Under the guard, so a takeover cannot land between the reading and the
+    deleting. When another worker holds the guard the lock is left: this
+    process is about to end, which makes it stale.
+    """
+    with _takeover_guard(lock_path) as held:
+        info = _read_json(lock_path) if held else None
+        if info is not None and info.get("pid") == os.getpid() and info.get("started_at") == started:
+            lock_path.unlink(missing_ok=True)
 
 
 def _write_state(path: Path, state: dict) -> None:
