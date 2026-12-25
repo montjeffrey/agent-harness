@@ -274,7 +274,7 @@ def load_projects(registry: Mapping | None = None) -> tuple[list[ProjectMemory],
         if root is None or not root.is_dir():
             notes.append(f"{project_id}: registered path is missing; skipped")
             continue
-        name = str(record.get("name") or root.name)
+        name = memory_store.one_line(record.get("name") or root.name)
         entries = tuple(
             e
             for e in memory_store.iter_entries(memory_store.project_memory_dir(root))

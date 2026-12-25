@@ -68,7 +68,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
-from harness import memory_store
+from harness import memory_store, plain_text
 
 REVIEW_ACTIONS: tuple[str, ...] = ("accept", "reject", "resolve", "supersede")
 
@@ -133,7 +133,7 @@ class Group:
 
     @property
     def types(self) -> dict[str, int]:
-        return dict(Counter(str(e.get("type") or "?") for e in self.entries))
+        return dict(Counter(memory_store.one_line(e.get("type") or "?") for e in self.entries))
 
 
 def locate_entry(directory: Path, entry_id: str) -> tuple[list[str], int, dict]:
@@ -245,6 +245,8 @@ def _plan_transition(
             f"not reviewed again"
         )
 
+    # Without this, a note that shows nothing would count as evidence.
+    note = plain_text.visible(str(note or "")).strip()
     updated = dict(original)
     updated["reviewed_at"] = stamp
     if note:
@@ -283,7 +285,7 @@ def _plan_transition(
         if entry_type not in RESOLVABLE_TYPES:
             raise ValueError(
                 f"only {sorted(RESOLVABLE_TYPES)} entries can be resolved; "
-                f"{entry_id} is a {entry_type}"
+                f"{entry_id} is a {memory_store.one_line(entry_type)}"
             )
         if not (commit or file or note):
             raise ValueError(
@@ -380,7 +382,7 @@ def apply_review(
     now = now or datetime.now(timezone.utc)
     with memory_store.writer_lock(directory):
         lines, index, original = locate_entry(directory, entry_id)
-        if expected is not None and original != expected:
+        if expected is not None and memory_store.parse_entry(lines[index]) != expected:
             raise ValueError(
                 f"{entry_id} changed since it was checked; leaving it for the next pass"
             )
@@ -546,12 +548,13 @@ def render_template(entries: Sequence[dict]) -> str:
     ]
     for group in group_pending(entries):
         lines.append(f"## {group.key} ({group.size})")
-        for entry in group.entries:
+        # With each field on one line: text after a line break would be a decision.
+        for entry in map(memory_store.for_display, group.entries):
             tags = ",".join(entry.get("tags") or [])
-            lines.append(f"# [{entry.get('type')}] {str(entry.get('summary') or '').strip()}")
+            lines.append(f"# [{entry.get('type')}] {entry.get('summary') or ''}")
             if tags:
                 lines.append(f"#   tags: {tags}")
-            lines.append(f"skip {entry.get('id')}")
+            lines.append(f"skip {shlex.quote(str(entry.get('id')))}")
         lines.append("")
     return "\n".join(lines)
 
@@ -570,10 +573,10 @@ def select_pending(entries: Sequence[dict], selector: str) -> list[dict]:
     if selector == SELECT_ALL:
         return pending
     if selector.startswith("tag:"):
-        tag = selector[len("tag:"):]
+        tag = memory_store.one_line(selector[len("tag:"):])
         if tag == UNTAGGED_KEY:
-            return [e for e in pending if not e.get("tags")]
-        return [e for e in pending if tag in (e.get("tags") or [])]
+            return [e for e in pending if not memory_store.clean_tags(e.get("tags"))]
+        return [e for e in pending if tag in memory_store.clean_tags(e.get("tags"))]
     if selector.startswith("type:"):
         kind = selector[len("type:"):]
         if kind not in memory_store.ENTRY_TYPES:
@@ -609,17 +612,17 @@ def group_pending(entries: Sequence[dict], by: str = "topic") -> list[Group]:
     frequency: Counter[str] = Counter()
     if by == "topic":
         for entry in pending:
-            frequency.update(t for t in (entry.get("tags") or []) if isinstance(t, str))
+            frequency.update(memory_store.clean_tags(entry.get("tags")))
 
     buckets: dict[str, list[dict]] = {}
     for entry in pending:
-        tags = [t for t in (entry.get("tags") or []) if isinstance(t, str)]
+        tags = memory_store.clean_tags(entry.get("tags"))
         if by == "topic" and tags:
             # Ties break alphabetically so the assignment is stable across runs.
             best = min(tags, key=lambda t: (-frequency[t], t))
             key = f"tag:{best}"
         else:
-            key = f"type:{entry.get('type') or '?'}"
+            key = f"type:{memory_store.one_line(entry.get('type') or '?')}"
         buckets.setdefault(key, []).append(entry)
 
     groups = [

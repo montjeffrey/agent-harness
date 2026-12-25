@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from harness import memory_compact, memory_store
+from harness import memory_compact, memory_store, plain_text
 
 # Per-section character budgets. They deliberately sum to more than
 # DEFAULT_MAX_CHARS: a section may use its full allowance when earlier
@@ -248,7 +248,7 @@ def _parse_markdown_sections(path: Path) -> list[tuple[str, list[str]]]:
     if not path.is_file():
         return []
     try:
-        text = path.read_text(encoding="utf-8")
+        text = plain_text.visible(path.read_text(encoding="utf-8"))
     except OSError:
         return []
 
@@ -475,13 +475,14 @@ def durable_pools(
 
 
 def _split_terms(value: object) -> tuple[str, ...]:
-    """Comma-separated string (or list) -> lowercased, de-duplicated terms."""
+    """Comma-separated string (or list) -> lowercased, de-duplicated terms,
+    folded the way tags are when they are saved."""
     if value is None:
         return ()
     items = value.split(",") if isinstance(value, str) else [str(v) for v in value]
     terms: list[str] = []
     for item in items:
-        term = item.strip().lower()
+        term = memory_store.one_line(item).lower()
         if term and term not in terms:
             terms.append(term)
     return tuple(terms)
@@ -1124,7 +1125,7 @@ def render_search_markdown(result: SearchResult) -> str:
         out.append("_No live entries matched; try broader terms, another `projects` value, or fewer filters._")
     if result.omitted:
         out.append(f"_... {result.omitted} more omitted for budget._")
-    return "\n".join(out).rstrip() + "\n"
+    return plain_text.visible("\n".join(out).rstrip() + "\n")
 
 
 # --- rendering ------------------------------------------------------------
@@ -1159,7 +1160,8 @@ def render_markdown(packet: ContextPacket) -> str:
         out.extend(f"- {w}" for w in packet.warnings)
         out.append("")
 
-    return "\n".join(out).rstrip() + "\n"
+    # Last, so that prose, notes and annotations pass through it as well.
+    return plain_text.visible("\n".join(out).rstrip() + "\n")
 
 
 def render_json(packet: ContextPacket) -> str:
@@ -1187,4 +1189,5 @@ def render_json(packet: ContextPacket) -> str:
         ],
         "warnings": list(packet.warnings),
     }
-    return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    shown = memory_store.for_display(payload, plain_text.visible)
+    return json.dumps(shown, indent=2, ensure_ascii=False) + "\n"

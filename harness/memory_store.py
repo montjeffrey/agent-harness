@@ -56,13 +56,13 @@ import re
 import subprocess
 import threading
 import time
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from harness import atomicwrite
+from harness import atomicwrite, plain_text
 
 SCHEMA_VERSION = 1
 
@@ -343,6 +343,9 @@ def validate_entry(entry: dict, now: datetime | None = None) -> dict:
     summary = rec.get("summary")
     if not isinstance(summary, str) or not summary.strip():
         raise ValueError("summary is required and must be a non-empty string")
+    summary = rec["summary"] = plain_text.visible(summary)
+    if not summary.strip() and status not in CLOSED_STATUSES:  # an older one can still be closed
+        raise ValueError("summary holds no visible text")
     if len(summary) > MAX_SUMMARY_CHARS:
         raise ValueError(
             f"summary exceeds the {MAX_SUMMARY_CHARS}-character limit "
@@ -353,6 +356,7 @@ def validate_entry(entry: dict, now: datetime | None = None) -> dict:
     if tags is not None:
         if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
             raise ValueError(f"tags must be a list of strings, got {tags!r}")
+        rec["tags"] = clean_tags(tags)
 
     source = rec.get("source")
     if source is not None and not isinstance(source, dict):
@@ -387,19 +391,44 @@ def validate_entry(entry: dict, now: datetime | None = None) -> dict:
     return rec
 
 
-# Control characters and line separators, plus the invisible direction and
-# zero-width marks (U+200B-200F, U+202A-202E, U+2066-2069, U+FEFF) that can hide
-# or reorder text in a rendered line.
-_CONTROL_RE = re.compile(
-    "[" + chr(0) + "-" + chr(31) + chr(127) + "-" + chr(159)
-    + chr(0x2028) + chr(0x2029) + chr(0x200B) + "-" + chr(0x200F)
-    + chr(0x202A) + "-" + chr(0x202E) + chr(0x2066) + "-" + chr(0x2069) + chr(0xFEFF) + "]"
-)
-
-
 def one_line(value: object) -> str:
     """Stored text folded onto a single line (see `memory_context`)."""
-    return " ".join(_CONTROL_RE.sub(" ", str(value)).split())
+    return " ".join(plain_text.visible(str(value)).split())
+
+
+def clean_tags(tags: object) -> list[str]:
+    """An entry's tags, each on a single line and none of them empty.
+
+    For saving an entry and again for reading one, since the tags of older
+    entries were stored as they came.
+    """
+    if not isinstance(tags, (list, tuple)):
+        return []
+    return [tag for tag in (one_line(t) for t in tags if isinstance(t, str)) if tag]
+
+
+def for_display(value: object, clean: Callable[[str], str] = one_line) -> object:
+    """A copy of stored data with `clean` applied to every string in it.
+
+    Only for showing it: ids, paths and commits are looked up as recorded. A
+    field name or an id that `clean` changes is spelled out in JSON instead,
+    because without the difference it could be taken for another one.
+    """
+    if isinstance(value, str):
+        return clean(value)
+    if isinstance(value, dict):
+        return {
+            _spelled_out(name, clean): _spelled_out(item, clean) if name == "id" else for_display(item, clean)
+            for name, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [for_display(item, clean) for item in value]
+    return value
+
+
+def _spelled_out(value: object, clean: Callable[[str], str]) -> object:
+    """The value itself, or in JSON if `clean` would change it."""
+    return value if for_display(value, clean) == value else json.dumps(value)
 
 
 WRITE_LOCK_NAME = ".write.lock"
@@ -628,6 +657,20 @@ def rewrite_entries(
     )
 
 
+def parse_entry(line: str) -> dict | None:
+    """The entry on one inbox line as readers get it, or None when the line is
+    malformed or of an unknown schema version."""
+    try:
+        rec = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(rec, dict) or rec.get("schema") != SCHEMA_VERSION:
+        return None
+    if rec.get("tags"):
+        rec["tags"] = clean_tags(rec["tags"])
+    return rec
+
+
 def iter_entries(
     directory: Path,
     type: str | None = None,
@@ -654,13 +697,8 @@ def iter_entries(
         line = line.strip()
         if not line:
             continue
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(rec, dict):
-            continue
-        if rec.get("schema") != SCHEMA_VERSION:
+        rec = parse_entry(line)
+        if rec is None:
             continue
         if type is not None and rec.get("type") != type:
             continue
@@ -791,7 +829,7 @@ def register_project(project_root: Path, now: datetime | None = None) -> str:
     registry["projects"][project_id] = {
         **existing,
         "path": str(resolved),
-        "name": resolved.name,
+        "name": one_line(resolved.name),
         "first_seen": existing.get("first_seen", stamp),
         "last_seen": stamp,
     }

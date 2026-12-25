@@ -108,11 +108,12 @@ def claim(
 
         if original.get("type") not in memory_tasks.WORK_TYPES:
             raise ValueError(
-                f"{entry_id} is a {original.get('type')}; only "
+                f"{entry_id} is a {memory_store.one_line(original.get('type'))}; only "
                 f"{sorted(memory_tasks.WORK_TYPES)} entries can be claimed"
             )
         if original.get("status") not in memory_tasks.OPEN_STATUSES:
-            raise ValueError(f"{entry_id} is {original.get('status')}; only open work can be claimed")
+            status = memory_store.one_line(original.get("status"))
+            raise ValueError(f"{entry_id} is {status}; only open work can be claimed")
 
         existing = original.get("claim")
         reclaimed_from: str | None = None
@@ -123,7 +124,7 @@ def claim(
                     f"(since {existing.get('ts')}); wait for it to go stale "
                     f"(>{CLAIM_STALE_HOURS}h) or have that owner release it"
                 )
-            reclaimed_from = existing.get("owner")
+            reclaimed_from = memory_store.for_display(existing.get("owner"))
 
         updated = dict(original)
         updated["claim"] = {"owner": owner, "ts": memory_store.format_ts(now)}

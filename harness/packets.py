@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from harness import work
+from harness import plain_text, work
 from harness.work import WorkError
 
 SCHEMA = 1
@@ -183,7 +183,8 @@ def _hidden(value: str) -> str | None:
     """The first character in ``value`` that is drawn as nothing, apart from one
     selector then one joiner after a visible character; None when there is none."""
     for ch in value:
-        if (unicodedata.category(ch) in ("Cf", "Cs") and ch not in _JOINERS) or _BLANKS.fullmatch(ch):
+        kept = ch in _JOINERS or ch in plain_text.DRAWN_FORMATS
+        if (unicodedata.category(ch) in ("Cf", "Cs") and not kept) or _BLANKS.fullmatch(ch):
             return ch
     for run in _JOINED.finditer(value):
         if not _ONE_OF_EACH.fullmatch(run.group()):

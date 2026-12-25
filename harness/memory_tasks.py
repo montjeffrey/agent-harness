@@ -41,7 +41,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from harness import memory_store
+from harness import memory_store, plain_text
 
 # A tag needs at least this many open items before it can score as a
 # bottleneck -- one open task is work in progress, not a pattern.
@@ -119,7 +119,7 @@ def confirm(
     will not create. The entries are written `proposed`; see the module
     docstring for why.
     """
-    confirmation = (confirmation or "").strip()
+    confirmation = plain_text.visible(confirmation or "").strip()
     if not confirmation:
         raise ValueError(
             "confirmation text is required: record what the human actually "

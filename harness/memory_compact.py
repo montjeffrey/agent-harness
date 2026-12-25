@@ -598,21 +598,22 @@ def promoted_ids(durable_path: Path) -> set[str]:
 
 
 def _entry_line(entry: Mapping) -> str:
+    entry = memory_store.for_display(entry)
     entry_id = entry.get("id", "?")
     kind = entry.get("type", "?")
-    summary = str(entry.get("summary") or "").strip()
+    summary = entry.get("summary") or ""
     return f"- `{entry_id}` {kind}: {summary}"
 
 
 def render_archive(week: str, entries: Sequence[Mapping], now: datetime) -> str:
     """One compaction run's removals, as an appendable Markdown section."""
     lines = [f"## Compaction {memory_store.format_ts(now)}", ""]
-    for entry in sorted(entries, key=lambda e: str(e.get("id") or "")):
+    for entry in map(memory_store.for_display, sorted(entries, key=lambda e: str(e.get("id") or ""))):
         status = entry.get("status", "?")
         ts = entry.get("ts", "?")
         lines.append(
             f"- `{entry.get('id', '?')}` {entry.get('type', '?')}/{status} ({ts}): "
-            f"{str(entry.get('summary') or '').strip()}"
+            f"{entry.get('summary') or ''}"
         )
         source = entry.get("source")
         if isinstance(source, Mapping) and source:

@@ -550,7 +550,7 @@ def _fingerprint(entries: list[dict]) -> str:
 
 
 def _session_tag(session_id: str) -> str:
-    return f"{SESSION_TAG_PREFIX}{session_id.strip()[:8]}"
+    return memory_store.one_line(f"{SESSION_TAG_PREFIX}{session_id.strip()[:8]}")
 
 
 def _replace_group(memory_dir: Path, session_id: str, entries: list[dict], now: datetime) -> int:

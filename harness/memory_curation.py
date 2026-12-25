@@ -47,6 +47,7 @@ RELATIONSHIP_NEEDS_REVIEW = "relationship entries require human review"
 AUTO_ACCEPT_NOTE = "automatic curation: acceptance policy auto"
 NOT_AGENT_NOTE = "not an agent-recorded note; requires human review"
 AUTO_ACCEPT_REFUSED = "could not be accepted automatically; review it by hand"
+DUPLICATE_KEPT = "repeats another note but could not be rejected automatically; review it by hand"
 
 # Tags of entries written by machinery rather than chosen by an agent: hand-off
 # drafts, which are replaced every turn while still proposed, and progress
@@ -173,13 +174,17 @@ def curate(project_root: Path, now: datetime | None = None) -> CurationResult:
         )
         first = seen.get(key)
         if first:
-            memory_review.apply_review(
-                directory,
-                entry_id,
-                "reject",
-                note=f"automatic curation: exact duplicate of {first}",
-                now=now,
-            )
+            try:
+                memory_review.apply_review(
+                    directory,
+                    entry_id,
+                    "reject",
+                    note=f"automatic curation: exact duplicate of {first}",
+                    now=now,
+                )
+            except (LookupError, ValueError):
+                pending.append((entry_id, DUPLICATE_KEPT))
+                continue
             rejected.append(entry_id)
             continue
         seen[key] = entry_id
@@ -245,4 +250,5 @@ def render(result: CurationResult) -> str:
         lines.append(f"pending: {entry_id} — {reason}")
     if len(result.pending) > MAX_EXCEPTIONS:
         lines.append(f"pending: {len(result.pending) - MAX_EXCEPTIONS} further proposal(s) omitted")
-    return "\n".join(lines)
+    # Folded because an id in a hand-edited store can hold anything.
+    return "\n".join(memory_store.one_line(line) for line in lines)
