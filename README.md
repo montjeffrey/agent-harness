@@ -861,9 +861,11 @@ second machine starts with blank memory for both scopes.
 For a user-authorized implementation task, start it before editing. This
 records a unique chat/session owner, exact repository-relative path claims,
 the immutable base SHA, a branch, and a private plan outside the repository.
-It refuses active path overlap. When another task is active, or the primary
-checkout is dirty, it creates an external worktree automatically; otherwise it
-switches a clean primary checkout to the task branch.
+It refuses active path overlap. When another task is active, the primary
+checkout is dirty, or switching it would replace a file that Git does not
+track, such as an ignored `.env`, it creates an external worktree
+automatically; otherwise it switches a clean primary checkout to the task
+branch.
 
 ```bash
 agent-harness-work list

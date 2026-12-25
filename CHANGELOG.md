@@ -257,6 +257,10 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 - With automatic refresh on, a graph file that is lost, cut short or damaged
   after a good refresh is reported at every session start. It is built again
   once an hour has passed since that refresh.
+- `agent-harness-work start` never replaces a file that Git does not track, such
+  as an ignored `.env` that the new base has too. The task then gets a separate
+  worktree, and the note names the file. This holds for files in the folders of
+  submodules as well.
 - Curation compares an agent's note with the entries that are already decided,
   not only with other proposals. One that repeats an accepted entry is rejected
   as a duplicate. With `{"memory_acceptance": "auto"}`, one that repeats an entry

@@ -22,7 +22,7 @@ import subprocess
 import sys
 import uuid
 from collections.abc import Collection, Iterable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Iterator
@@ -89,6 +89,7 @@ class Task:
 
 def _git(
     directory: Path, *args: str, stdin: str | None = None, env: dict[str, str] | None = None, timeout: float = 30,
+    errors: str = "replace",
 ) -> str:
     """Run a fixed-shape Git command and return stdout, never through a shell.
 
@@ -104,26 +105,31 @@ def _git(
     thread. The exception is swallowed and ``stdout`` comes back None. Git
     emits UTF-8 paths and content. ``errors="replace"`` keeps a non-UTF-8
     file's diff readable instead of failing it; that output is lossy, which
-    is acceptable for review.
+    is acceptable for review. ``_listed`` asks for names as they are. With
+    ``-z`` a name can hold a line break, which text mode would change.
     """
+    names = "-z" in args
     try:
         result = subprocess.run(
             ["git", "-C", str(directory), *args],
-            **({"stdin": subprocess.DEVNULL} if stdin is None else {"input": stdin}),
+            **({"stdin": subprocess.DEVNULL} if stdin is None else {"input": stdin.encode() if names else stdin}),
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+            text=not names,
+            encoding=None if names else "utf-8",
+            errors=None if names else errors,
             env={**os.environ, **(env or {})},
             check=False,
             timeout=timeout,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise WorkError(f"could not run git: {exc}") from exc
+    stdout, stderr = result.stdout, result.stderr
+    if names:
+        stdout, stderr = stdout.decode("utf-8", errors), stderr.decode("utf-8", "replace")
     if result.returncode != 0:
-        detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
+        detail = stderr.strip() or stdout.strip() or f"exit {result.returncode}"
         raise WorkError(f"git {' '.join(args)} failed: {detail}")
-    return result.stdout.strip()
+    return stdout if names else stdout.strip()
 
 
 def _identity(start: Path) -> tuple[Path, Path, str]:
@@ -441,6 +447,77 @@ def uncommitted(folder: Path, lost: Collection[str], pathspecs: Iterable[str] = 
     return taken
 
 
+def _listed(folder: Path, *args: str) -> list[str]:
+    """What Git prints with ``-z``; a name of any bytes comes back so that it can be looked up."""
+    return [field for field in _git(folder, *args, errors="surrogateescape").split("\0") if field]
+
+
+def _every_file(folder: Path) -> set[str]:
+    """The files and links below a folder, and what in it cannot be read."""
+    found: set[str] = set()
+
+    def unread(error: OSError) -> None:
+        if not isinstance(error, FileNotFoundError):
+            found.add(os.path.relpath(error.filename, folder))
+
+    for where, folders, files in os.walk(folder, onerror=unread):
+        links = [name for name in folders if os.path.islink(os.path.join(where, name))]
+        found.update((Path(where) / name).relative_to(folder).as_posix() for name in files + links)
+    return found
+
+
+def _untracked(folder: Path) -> set[str]:
+    """The files and links that Git does not track there, ignored or not; all of them in a repository inside it."""
+    own: set[str] = set()
+    for path in _listed(folder, "ls-files", "-z", "--others"):
+        own.update([path] if path[-1] != "/" else (path + name for name in _every_file(folder / path)))
+    return own
+
+
+def _files_in_the_way(folder: Path, old: str, new: str) -> list[str]:
+    """Where the new commit adds something at, above or inside a file or link that Git does not track."""
+    own = {path.rstrip("/") for path in _untracked(folder)}
+    folders: set[str] = set()
+    for path in own:
+        while (path := path.rpartition("/")[0]) and path not in folders:
+            folders.add(path)
+
+    found: dict[str, None] = {}
+    for at in _listed(folder, "diff-tree", "-r", "-z", "--name-only", "--no-renames", "--diff-filter=A", old, new):
+        if at in folders:
+            found[at] = None
+        while at:  # a file or link can stand where the commit has a folder
+            if at in own:
+                found[at] = None
+            at = at.rpartition("/")[0]
+    return list(found)
+
+
+def _switch(repo: Repository, branch: str, sha: str) -> list[str]:
+    """Create ``branch`` at ``sha`` and switch the checkout to it.
+
+    Returns what forbids it, if anything; the checkout is then as it was. Git
+    itself refuses, as a whole, a switch that would replace files it does not
+    track, here the ignored ones too.
+    A switch that fails for another reason, or is interrupted, leaves no branch.
+    """
+    in_the_way: list[str] = []
+    _git(repo.root, "branch", branch, sha)  # `switch -c` would create it after it changed the files
+    try:
+        _git(repo.root, "switch", "--no-overwrite-ignore", branch)
+    except BaseException as exc:
+        if _git(repo.root, "branch", "--show-current") == branch:  # it was done, and a hook failed after it
+            with contextlib.suppress(WorkError):
+                _git(repo.root, "switch", "--no-overwrite-ignore", repo.current_branch)
+        elif isinstance(exc, WorkError) and not _working_tree_dirty(repo):  # else it stopped half-way
+            in_the_way = _files_in_the_way(repo.root, repo.head, sha)
+        with contextlib.suppress(WorkError):
+            _git(repo.root, "branch", "-D", branch)
+        if not in_the_way:
+            raise
+    return in_the_way
+
+
 def start(
     directory: Path,
     summary: str,
@@ -497,6 +574,21 @@ def start_with_base(
             reason = "another session is active" if concurrent else "the primary checkout has uncommitted changes"
             raise WorkError(f"cannot use the primary checkout: {reason}; retry with --worktree auto or always")
 
+        worktree = repo.root
+        if not use_worktree:
+            if repo.current_branch is None:
+                raise WorkError("cannot switch the primary checkout from a detached HEAD; use --worktree always")
+            in_the_way = _switch(repo, branch, choice.sha)
+            if in_the_way:
+                first = in_the_way[0] if in_the_way[0].isprintable() else repr(in_the_way[0])
+                more = f" (and {len(in_the_way) - 1} more)" if len(in_the_way) > 1 else ""
+                reason = f"switching it could overwrite files that Git does not track: {first}{more}"
+                if worktree_mode == "never":
+                    raise WorkError(f"cannot use the primary checkout: {reason}; retry with --worktree auto or always")
+                use_worktree = True
+                added = f"used a separate worktree because {reason}"
+                choice = replace(choice, note=f"{choice.note}; {added}" if choice.note else added)
+
         if use_worktree:
             worktree = _worktree_path(repo, task_id)
             worktree.parent.mkdir(parents=True, exist_ok=True)
@@ -504,7 +596,7 @@ def start_with_base(
             # would make the task branch track origin/main.
             try:
                 _git(repo.root, "worktree", "add", "-b", branch, str(worktree), choice.sha)
-            except WorkError:
+            except BaseException:
                 # `worktree add -b` creates the branch before it populates the
                 # checkout, so a failure there (long path, disk, hook) leaves a
                 # branch no task record points at. The name is unique to this
@@ -516,11 +608,6 @@ def start_with_base(
                 with contextlib.suppress(WorkError):
                     _git(repo.root, "branch", "-D", branch)
                 raise
-        else:
-            if repo.current_branch is None:
-                raise WorkError("cannot switch the primary checkout from a detached HEAD; use --worktree always")
-            _git(repo.root, "switch", "-c", branch, choice.sha)
-            worktree = repo.root
 
         task = Task(
             id=task_id,
@@ -547,7 +634,7 @@ def start_with_base(
                 if use_worktree:
                     _git(repo.root, "worktree", "remove", "--force", str(worktree))
                 else:
-                    _git(repo.root, "switch", repo.current_branch)
+                    _git(repo.root, "switch", "--no-overwrite-ignore", repo.current_branch)
                 _git(repo.root, "branch", "-D", branch)
             raise
     return task, choice
