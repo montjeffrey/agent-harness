@@ -21,6 +21,7 @@ import os
 import subprocess
 import sys
 import uuid
+from collections.abc import Collection, Iterable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -416,6 +417,30 @@ def _working_tree_dirty(repo: Repository) -> bool:
     return bool(_git(repo.root, "status", "--porcelain=v1", "--untracked-files=all"))
 
 
+def uncommitted(folder: Path, lost: Collection[str], pathspecs: Iterable[str] = ()) -> dict[str, bool]:
+    """What a Git command that drops or puts away such changes would take here, named from the top of the checkout,
+    and whether Git ignores it.
+
+    ``lost`` holds the kinds that are lost: ``staged`` and ``unstaged`` changes to tracked files, ``new`` files and
+    ``ignored`` ones, and with ``folders`` also those in a folder that holds nothing else (it is named with a ``/``).
+    """
+    listed = "normal" if {"new", "ignored"} & set(lost) else "no"
+    ignored = ["--ignored"] if "ignored" in lost else []
+    # The line about the branch comes first and keeps the blank that the first entry may start with.
+    entries = _git(folder, "--no-optional-locks", "status", "--porcelain=v1", "--branch", "-z", "--no-renames",
+                   f"--untracked-files={listed}", *ignored, "--", *pathspecs).split("\0")[1:]
+    taken = {}
+    for entry in entries:
+        states, name = entry[:2], entry[3:]
+        if states in ("??", "!!"):
+            fits = ("new" if states == "??" else "ignored") in lost and ("folders" in lost or not name.endswith("/"))
+        else:
+            fits = ("staged" in lost and states[:1] != " ") or ("unstaged" in lost and states[1:] != " ")
+        if name and fits:
+            taken[name] = states == "!!"
+    return taken
+
+
 def start(
     directory: Path,
     summary: str,
@@ -539,7 +564,7 @@ def active_tasks(repo: Repository) -> list[Task]:
 
     Takes an already-resolved ``Repository`` rather than a directory so a
     caller on a hot path -- the PreToolUse claim guard runs before every
-    edit -- resolves the repository once and reads state once.
+    edit and shell command -- resolves the repository once and reads state once.
     """
     return [task for task in _load_tasks(repo) if task.status == ACTIVE]
 

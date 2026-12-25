@@ -407,15 +407,40 @@ def install_vault_files(
     return actions
 
 
+def _hook_commands(entry: object) -> list[object]:
+    hooks = entry.get("hooks") if isinstance(entry, dict) else None
+    return [hook.get("command") for hook in hooks if isinstance(hook, dict)] if isinstance(hooks, list) else []
+
+
+def _for_all_its_tools(current: dict, entry: dict) -> dict:
+    """An entry of ours as it stands in the settings, with the tools that it does not name yet."""
+    named = current.get("matcher")
+    if not isinstance(named, str) or named in ("", "*") or not entry.get("matcher"):
+        return current  # it runs for every tool
+    missing = [tool for tool in entry["matcher"].split("|") if tool not in named.split("|")]
+    return {**current, "matcher": "|".join([named, *missing])}
+
+
 def deep_merge_hooks(existing: dict, fragment: dict) -> dict:
-    """Merge fragment's hooks into existing settings without duplicating entries."""
+    """Merge fragment's hooks into existing settings without duplicating entries.
+
+    An entry that runs the same command is one of ours, perhaps from an older
+    version: it stays where it stands, with what a person has set in it, and
+    gets the tools it lacks. A second one would run the hook twice.
+    """
     merged = dict(existing)
     merged_hooks = dict(merged.get("hooks", {}))
 
     for event, entries in fragment.get("hooks", {}).items():
         current_entries = list(merged_hooks.get(event, []))
         for entry in entries:
-            if entry not in current_entries:
+            if entry in current_entries:
+                continue
+            for index, current in enumerate(current_entries):
+                if _hook_commands(current) == _hook_commands(entry):
+                    current_entries[index] = _for_all_its_tools(current, entry)
+                    break
+            else:
                 current_entries.append(entry)
         merged_hooks[event] = current_entries
 

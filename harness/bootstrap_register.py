@@ -76,13 +76,13 @@ HOOK_SPECS: tuple[HookSpec, ...] = (
     # Path-claim enforcement. Belongs at user scope precisely because the
     # sessions it arbitrates between are in different projects and different
     # clients; a project-local install would only guard the one repository
-    # that happened to be enrolled. It denies only a proven conflict with
-    # another live session and allows everything else, so installing it
+    # that happened to be enrolled. It denies only a conflict with another
+    # session's active task and allows everything else, so installing it
     # everywhere costs nothing where no task is claimed.
     HookSpec(
         event="PreToolUse",
         script="hooks/claude/claim_guard.py",
-        matcher="Edit|MultiEdit|Write|NotebookEdit",
+        matcher="Edit|MultiEdit|Write|NotebookEdit|Bash|PowerShell|Monitor",
         timeout=10,
     ),
     # The graph's answer beside a Grep for a symbol. User scope because it

@@ -879,6 +879,17 @@ path claims but deliberately does not rebase, merge, delete branches, or
 delete worktrees. Use the matching MCP tools (`work_start`, `work_status`,
 `work_diff`, `work_finish`) when the client has the harness server registered.
 
+In Claude Code a hook holds other sessions to these claims: it refuses an
+edit, or a shell command, that would change a claimed path or remove the
+checkout its task works in. In a checkout that two sessions share it also
+refuses a Git command that would drop or put away changes to a claimed path
+that are not committed, and a command that changes files from a list it works
+out as it runs, when a claimed file could be on that list. A list taken from a
+claimed folder is refused also when the owner works in another worktree. The
+hook goes by what the command line says and by the programs it knows, so what a
+script or another program writes on its own is not seen; a worktree per task
+covers that.
+
 #### Task packets
 
 A planner can split a large change into packets and write them as one JSON

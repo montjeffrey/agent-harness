@@ -19,6 +19,18 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 
 ### Added
 
+- The claim guard covers `Bash`, `PowerShell` and `Monitor`: it reads which
+  files a command names as its output (`harness/shell_writes.py`, and
+  `harness/code_writes.py` for inline Python, Node, Ruby and PHP) and which it
+  picks by a pattern (`harness/found_files.py`). Removing the checkout that
+  another session's task works in is refused too. Where the owner of a claim
+  works in the same checkout, so are a Git command that would drop or put away
+  changes that are not committed, and a command that changes files from a list
+  it works out as it runs, when a claimed file could be on that list. A list
+  taken from a claimed folder is refused also when the owner works in another
+  worktree. A target that the command line does not state is allowed. Re-run
+  `agent-harness-setup` to register the wider matcher, or
+  `agent-harness-install --hooks` where a project's own settings hold the hooks.
 - `bandit` and `zizmor` run on every pull request.
 - `agent-harness-footprint` (`harness/footprint.py`): the memory each agent
   session holds, by role (client, harness server, gate, other servers, other
@@ -196,6 +208,9 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 
 ### Fixed
 
+- `agent-harness-install --hooks` gives an older entry that runs only this
+  command the tools it lacks, instead of adding a second one beside it, and
+  keeps what a person has set in it.
 - Two graph refreshes no longer run at once when one ends just as two others
   begin.
 - A note saved after a half-written line is stored on a line of its own, and a
