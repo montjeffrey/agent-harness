@@ -196,6 +196,7 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 
 ### Fixed
 
+- A tag stays on one line of the file that `triage template` writes.
 - Project memory in a subdirectory of a repository now stays out of git too.
   Enrolling `apps/web` looked for `.git` in that folder only, so
   `.agent-harness/` was listed by `git status`. A project enrolled earlier
@@ -270,6 +271,15 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 
 ### Changed
 
+- Notes and their tags keep visible characters only; notes stored earlier are
+  cleaned when they are shown. The one joiner or emoji selector that may follow
+  a character is kept, and so are signs that are drawn although Unicode calls
+  them format characters. The flags of England, Scotland and Wales become
+  the plain black flag, and a variant form of a Japanese character its usual
+  form. A review note or confirmation with no visible text does not count as
+  evidence.
+- A note that a code-graph answer links to shows its label there too, such as
+  `(proposed)`.
 - Text taken from a README or decision record is labelled "document text,
   unreviewed" until it is accepted in review. Until then it stays `inferred`
   and is not copied to `durable.md` or `active.md`. Entries that an earlier

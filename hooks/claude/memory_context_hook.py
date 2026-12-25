@@ -410,7 +410,10 @@ def emit(project_root: Path, session_id: str | None = None) -> str:
         # Nothing else may follow a refusal: the hand-off block reads the same
         # untrusted store the notice says was not loaded.
         return text
-    return text + handoff_block(project_root, session_id)
+    from harness import plain_text  # path set by `_emit_toc`
+
+    # Last, so that no line reaches the session around it.
+    return plain_text.visible(text + handoff_block(project_root, session_id))
 
 
 def handoff_block(project_root: Path, session_id: str | None = None) -> str:

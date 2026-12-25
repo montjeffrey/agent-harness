@@ -514,16 +514,17 @@ def cmd_status(args: argparse.Namespace) -> int:
         for rec in entries:
             by_status[rec.get("status", "?")] = by_status.get(rec.get("status", "?"), 0) + 1
             by_type[rec.get("type", "?")] = by_type.get(rec.get("type", "?"), 0) + 1
-        print("  by status: " + ", ".join(f"{k}={v}" for k, v in sorted(by_status.items())))
-        print("  by type:   " + ", ".join(f"{k}={v}" for k, v in sorted(by_type.items())))
-        print(f"  newest:    {entries[-1].get('ts', '?')}")
+        one_line = memory_store.one_line
+        print("  by status: " + ", ".join(f"{one_line(k)}={v}" for k, v in sorted(by_status.items())))
+        print("  by type:   " + ", ".join(f"{one_line(k)}={v}" for k, v in sorted(by_type.items())))
+        print(f"  newest:    {one_line(entries[-1].get('ts', '?'))}")
 
         open_work = [r for r in entries if r.get("type") in ("task", "blocker")
                      and r.get("status") in ("proposed", "accepted")]
         if open_work:
             print(f"\n  open work ({len(open_work)}):")
             for rec in open_work[-5:]:
-                print(f"    [{rec.get('type')}] {rec.get('summary')}")
+                print(f"    [{rec.get('type')}] {one_line(rec.get('summary'))}")
     else:
         print("  (nothing recorded yet)")
 
@@ -563,15 +564,16 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     print(f"{prefix}: {result.describe()}")
 
     for entry in result.proposed:
-        print(f"  [{entry['type']}] {entry['summary'][:110]}")
-    for name, reason in result.rejected:
+        print(f"  [{entry['type']}] {memory_store.one_line(entry['summary'])[:110]}")
+    for name, reason in memory_store.for_display(result.rejected):
         print(f"  skipped {name}: {reason}", file=sys.stderr)
 
+    scope_reason = memory_store.one_line(result.scope_reason)
     if result.scope_seeded:
         verb = "would seed" if args.dry_run else "seeded"
-        print(f"  {verb} scope.md purpose: {result.scope_reason[:110]}")
-    elif result.scope_reason:
-        print(f"  scope.md untouched: {result.scope_reason}")
+        print(f"  {verb} scope.md purpose: {scope_reason[:110]}")
+    elif scope_reason:
+        print(f"  scope.md untouched: {scope_reason}")
 
     if not result.wrote_anything:
         print("nothing to do -- documentation already mapped")
@@ -609,7 +611,7 @@ def cmd_claim(args: argparse.Namespace) -> int:
         if not open_items:
             print("no open tasks or blockers")
             return 1
-        for entry in open_items:
+        for entry in map(memory_store.for_display, open_items):
             c = entry.get("claim")
             if c and not memory_claims.is_stale(c):
                 tag = f"claimed by {c.get('owner')} since {c.get('ts')}"
@@ -660,7 +662,7 @@ def cmd_review(args: argparse.Namespace) -> int:
             print(f"nothing awaiting review in {args.scope} memory")
             return 1
         print(f"{len(pending)} awaiting review in {args.scope} memory:\n")
-        for rec in pending:
+        for rec in map(memory_store.for_display, pending):
             print(f"  {rec['id']}  [{rec.get('type')}] {rec.get('summary')}")
         print("\nAccept with `agent-harness-memory review accept <id>`.")
         return 0
@@ -691,7 +693,7 @@ def cmd_review(args: argparse.Namespace) -> int:
 
     print(f"{result.entry['id']} -> {result.entry['status']}")
     if result.created:
-        print(f"  replacement: {result.created['id']} {result.created['summary']}")
+        print(f"  replacement: {result.created['id']} {memory_store.one_line(result.created['summary'])}")
     return 0
 
 
@@ -699,7 +701,8 @@ TRIAGE_SUMMARY_CHARS = 96
 
 
 def _triage_line(entry: dict) -> str:
-    summary = str(entry.get("summary") or "").strip().replace("\n", " ")
+    entry = memory_store.for_display(entry)
+    summary = str(entry.get("summary") or "")
     if len(summary) > TRIAGE_SUMMARY_CHARS:
         summary = summary[: TRIAGE_SUMMARY_CHARS - 3] + "..."
     date = str(entry.get("ts") or "")[:10]
@@ -777,7 +780,7 @@ def cmd_triage(args: argparse.Namespace) -> int:
 
         groups = memory_review.group_pending(pending, by=args.by)
         if args.group:
-            groups = [g for g in groups if g.key == args.group]
+            groups = [g for g in groups if g.key == memory_store.one_line(args.group)]
             if not groups:
                 print(f"no group {args.group!r}; groups are: "
                       + ", ".join(g.key for g in memory_review.group_pending(pending, by=args.by)),
@@ -835,9 +838,9 @@ def cmd_triage(args: argparse.Namespace) -> int:
     verb = "would apply" if args.dry_run else "applied"
     print(f"{verb} {len(results)} decision(s) to {args.scope} memory:")
     for result in results:
-        print(f"  {result.entry['id']} -> {result.entry['status']}")
+        print(f"  {memory_store.one_line(result.entry['id'])} -> {result.entry['status']}")
         if result.created:
-            print(f"    replacement: {result.created['id']} {result.created['summary']}")
+            print(f"    replacement: {result.created['id']} {memory_store.one_line(result.created['summary'])}")
     if args.dry_run:
         print("\ndry run -- nothing was written.")
     return 0
@@ -998,7 +1001,7 @@ def cmd_prune(args: argparse.Namespace) -> int:
 
     verb = "would remove" if args.dry_run else "removed"
     print(f"{verb} {len(result.removed)} of {total} registered projects:")
-    for project_id, path, reason in result.removed:
+    for project_id, path, reason in memory_store.for_display(result.removed):
         why = "path is gone" if reason == "missing" else "named by --id"
         print(f"  {project_id}  ({why}) {path or '(no path recorded)'}")
     print(f"  kept: {len(result.kept)}")

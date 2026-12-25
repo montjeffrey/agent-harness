@@ -767,12 +767,12 @@ def dispatch_memory(tool_name: str, arguments: dict) -> str:
                 return f"no memory recorded yet in {root}"
             by_status: dict[str, int] = {}
             for rec in entries:
-                key = str(rec.get("status", "?"))
+                key = memory_store.one_line(rec.get("status", "?"))
                 by_status[key] = by_status.get(key, 0) + 1
             counts = ", ".join(f"{k}={v}" for k, v in sorted(by_status.items()))
             return (
                 f"project {memory_store.project_id_for(root)}: {len(entries)} "
-                f"entries ({counts}); newest {entries[-1].get('ts', '?')}"
+                f"entries ({counts}); newest {memory_store.one_line(entries[-1].get('ts', '?'))}"
             )
 
         if tool_name == "memory_remember":
@@ -836,9 +836,9 @@ def dispatch_memory(tool_name: str, arguments: dict) -> str:
             )
             lines = [
                 f"recorded {outcome.decision['id']} as proposed (your confirmation "
-                f"is kept as its evidence): {outcome.decision['summary']}"
+                f"is kept as its evidence): {memory_store.one_line(outcome.decision['summary'])}"
             ]
-            lines += [f"  task {t['id']}: {t['summary']}" for t in outcome.tasks]
+            lines += [f"  task {t['id']}: {memory_store.one_line(t['summary'])}" for t in outcome.tasks]
             lines.append(
                 "A person makes these authoritative with `agent-harness-memory "
                 "review accept <id>`. Close each task with memory_task_done once "
@@ -856,7 +856,7 @@ def dispatch_memory(tool_name: str, arguments: dict) -> str:
                 commit=arguments.get("commit") or None,
                 file=arguments.get("file") or None,
             )
-            return f"{entry['id']} -> resolved: {entry['summary']}"
+            return f"{entry['id']} -> resolved: {memory_store.one_line(entry['summary'])}"
 
         if tool_name == "memory_tasks":
             from harness import memory_claims, memory_tasks
@@ -870,7 +870,7 @@ def dispatch_memory(tool_name: str, arguments: dict) -> str:
                 return "no open action tasks"
 
             def _claim_tag(e: dict) -> str:
-                c = e.get("claim")
+                c = memory_store.for_display(e.get("claim"))
                 if not c:
                     return "unclaimed"
                 if memory_claims.is_stale(c):

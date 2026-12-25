@@ -54,9 +54,10 @@ class NodeEvidence:
             ("blocker", self.blockers),
         ):
             for record in records:
+                flag = memory_store.status_flag(record)
                 lines.append(
-                    f"  memory {label}: {record.get('id', '?')} -- "
-                    f"{record.get('summary', '')}"
+                    f"  memory {label}: {memory_store.one_line(record.get('id', '?'))} -- "
+                    f"{f'({flag}) ' if flag else ''}{memory_store.one_line(record.get('summary', ''))}"
                 )
         return lines
 
