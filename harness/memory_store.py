@@ -49,6 +49,7 @@ outright rather than raising.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -57,7 +58,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -434,6 +435,21 @@ def _spelled_out(value: object, clean: Callable[[str], str]) -> object:
 WRITE_LOCK_NAME = ".write.lock"
 WRITE_LOCK_TIMEOUT_SECONDS = 30.0
 
+# How long a process id in a lock file counts (see `_has_recent_id`).
+ID_LOCK_SECONDS = 300
+
+_IS_WINDOWS = os.name == "nt"
+
+
+def _errnos(*names: str) -> frozenset[int]:
+    """These error numbers, as far as this system has them."""
+    return frozenset(getattr(errno, name) for name in names if hasattr(errno, name))
+
+
+_LOCKED_BY_SOMEONE = _errnos("EACCES", "EAGAIN", "EWOULDBLOCK", "EDEADLK")
+# EINVAL is what Windows makes of a drive that does not know the request.
+_NO_SYSTEM_LOCKS = _errnos("ENOLCK", "ENOSYS", "EOPNOTSUPP", "ENOTSUP", "EINVAL")
+
 # One entry per store this process has locked: (thread lock, holder depth).
 # The OS lock is per process (and on Windows per handle), so threads and
 # re-entrant callers are serialized here and only the outermost one touches it.
@@ -442,32 +458,41 @@ _process_locks_guard = threading.Lock()
 _lock_depth: dict[str, int] = {}
 
 
-def _os_lock(fd: int) -> None:
-    """Block until an exclusive lock on byte 0 of `fd` is held, or time out."""
-    deadline = time.monotonic() + WRITE_LOCK_TIMEOUT_SECONDS
-    while True:
-        try:
-            if os.name == "nt":
-                import msvcrt
+def _try_os_lock(fd: int) -> bool:
+    """Take an exclusive lock on byte 0 of `fd` if no one holds it.
 
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
+    Any other failure is raised: a drive without locks must not look like a
+    lock that someone else has.
+    """
+    try:
+        if _IS_WINDOWS:
+            import msvcrt
 
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return
-        except OSError:
-            if time.monotonic() >= deadline:
-                raise TimeoutError(
-                    f"timed out after {WRITE_LOCK_TIMEOUT_SECONDS:.0f}s waiting for the memory "
-                    f"write lock ({WRITE_LOCK_NAME}); another writer is holding it"
-                ) from None
-            time.sleep(0.01)
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno in _LOCKED_BY_SOMEONE:
+            return False
+        raise
+    return True
+
+
+def _os_lock(fd: int, seconds: float) -> bool:
+    """Wait up to `seconds` for an exclusive lock on byte 0 of `fd`."""
+    deadline = time.monotonic() + seconds
+    while not _try_os_lock(fd):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+    return True
 
 
 def _os_unlock(fd: int) -> None:
-    if os.name == "nt":
+    if _IS_WINDOWS:
         import msvcrt
 
         os.lseek(fd, 0, os.SEEK_SET)
@@ -476,6 +501,168 @@ def _os_unlock(fd: int) -> None:
         import fcntl
 
         fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _this_machine() -> bytes:
+    """The mark of a lock file made on this machine. A hash, so it does not tell the name."""
+    import socket
+
+    return hashlib.sha256(os.fsencode(socket.gethostname())).hexdigest()[:16].encode("ascii")
+
+
+def _has_recent_id(path: Path) -> bool:
+    """Whether the file at `path` is a lock by existing, and not one left behind.
+
+    Such a file has the id of its maker in it, but not the mark of this machine.
+    It was made by a copy of the harness from before system locks, or on a drive
+    without them, or on another machine: some shared drives keep system locks to
+    each machine. Only the age counts, as it does for that copy. Looking for the
+    process would not do: it may run on another machine, or in a container, that
+    shares this folder.
+    """
+    mark = _this_machine()
+    try:
+        info = path.stat()
+        age = time.time() - info.st_mtime
+        if not info.st_size:
+            # Just made, and the id follows. Some drives round file times to two seconds.
+            return abs(age) < 3
+        if age > ID_LOCK_SECONDS:
+            return False
+        # One too short to be marked is not opened: on Windows its maker could
+        # not remove it meanwhile, and a copy from before system locks would fail.
+        return info.st_size < len(mark) or not path.read_bytes().endswith(mark)
+    except FileNotFoundError:
+        return False
+    except PermissionError:
+        return True  # another user's, or on Windows one that its holder has locked
+
+
+@contextmanager
+def held_file(
+    path: Path, in_use: Callable[[Path], bool] = _has_recent_id
+) -> Iterator[bool]:
+    """Hold `path` as a lock, or yield False when someone else does.
+
+    The file is there while the lock is held, and a system lock on it shows
+    that its maker still runs. The system frees that one when its holder ends,
+    however it ends, so a file left behind is told from one in use at any age.
+
+    A copy of the harness from before system locks may run beside this one. It
+    holds the lock by the file existing and never looks for a system lock:
+    `in_use` tells its file from one left behind. The same goes for a file from
+    another machine, whose system lock may not be seen here. A drive without
+    system locks is used the way that copy uses it, with only this process's id
+    in the file.
+    """
+    maker = str(os.getpid()).encode("ascii")
+    marked = maker + b" " + _this_machine()  # now, so that the file is not empty for long
+    fd = _create_lock_file(path)
+    # Asked before the file is opened: on Windows an open file cannot be
+    # removed, and its holder may be about to do that.
+    if fd is None and not in_use(path):
+        _clear_left_behind(path, in_use)
+        fd = _create_lock_file(path)
+    if fd is None:
+        yield False
+        return
+    try:
+        # Another process may have the new file locked while it looks at it.
+        locked = _lock_file(fd, 1.0)
+        if locked is not False:
+            os.write(fd, marked if locked else maker)
+            with suppress(OSError):
+                os.fsync(fd)  # some shared drives show it to other machines only then
+        yield locked is not False and _is_at(fd, path)
+    finally:
+        # A file that stays is one left behind, which is no reason to fail here.
+        with suppress(OSError):
+            _remove_lock_file(fd, path)
+
+
+def _open_lock_file(path: Path, flags: int = 0) -> int:
+    """Open `path`, which Windows refuses while another process removes it."""
+    deadline = time.monotonic() + 1.0
+    while True:
+        try:
+            return os.open(path, os.O_RDWR | flags, 0o600)
+        except PermissionError:
+            if not _IS_WINDOWS or time.monotonic() >= deadline:
+                raise
+        time.sleep(0.01)
+
+
+def _create_lock_file(path: Path) -> int | None:
+    try:
+        return _open_lock_file(path, os.O_CREAT | os.O_EXCL)
+    except FileExistsError:
+        return None
+
+
+def _lock_file(fd: int, seconds: float) -> bool | None:
+    """`_os_lock`, or None on a drive that has no system locks."""
+    try:
+        return _os_lock(fd, seconds)
+    except OSError as exc:
+        if exc.errno in _NO_SYSTEM_LOCKS:
+            return None
+        raise
+
+
+def _clear_left_behind(path: Path, in_use: Callable[[Path], bool]) -> None:
+    """Remove the lock file at `path` if its holder has ended."""
+    try:
+        fd = _open_lock_file(path)
+    except FileNotFoundError:
+        return
+    except PermissionError:
+        # Another user's file. Its system lock cannot be asked for, so the age
+        # decides; to remove it takes only a right to the folder.
+        if not in_use(path):
+            path.unlink(missing_ok=True)
+        return
+    left_behind = False
+    try:
+        # Asked again, since another file may be there by now, and before locking
+        # it: on Windows not even this process could read it afterwards.
+        left_behind = not in_use(path) and _lock_file(fd, 0.0) is not False
+    finally:
+        if left_behind:
+            _remove_lock_file(fd, path)
+        else:
+            _close_lock_file(fd)
+
+
+def _is_at(fd: int, path: Path) -> bool:
+    try:
+        return os.path.samestat(os.fstat(fd), os.stat(path))
+    except OSError:
+        return False
+
+
+def _close_lock_file(fd: int) -> None:
+    with suppress(OSError):  # a drive without system locks has none to free
+        _os_unlock(fd)
+    os.close(fd)
+
+
+def _remove_lock_file(fd: int, path: Path) -> None:
+    """Remove the file open as `fd` from `path` and let go of its lock."""
+    try:
+        # While still locked: later on, the file at `path` may be someone else's.
+        if not _IS_WINDOWS and _is_at(fd, path):
+            path.unlink(missing_ok=True)
+    finally:
+        _close_lock_file(fd)
+    if _IS_WINDOWS:
+        # There, an open file cannot be removed. One that another process has open
+        # stays, with a time that tells every version it is left behind.
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            long_ago = time.time() - 2 * ID_LOCK_SECONDS
+            with suppress(OSError):
+                os.utime(path, (long_ago, long_ago))
 
 
 @contextmanager
@@ -518,7 +705,18 @@ def writer_lock(directory: Path) -> Iterator[None]:
                 "remove or replace that path"
             ) from exc
         try:
-            _os_lock(fd)
+            try:
+                locked = _os_lock(fd, WRITE_LOCK_TIMEOUT_SECONDS)
+            except OSError as exc:
+                raise OSError(
+                    f"cannot lock {lock_path} ({exc}); the memory store is only written "
+                    "on a drive with working file locks"
+                ) from exc
+            if not locked:
+                raise TimeoutError(
+                    f"timed out after {WRITE_LOCK_TIMEOUT_SECONDS:.0f}s waiting for the memory "
+                    f"write lock ({WRITE_LOCK_NAME}); another writer is holding it"
+                )
             _lock_depth[key] = 1
             try:
                 yield
