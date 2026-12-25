@@ -7,8 +7,13 @@ run it looks at two things and proposes an entry for each that is new:
 
 - **Commits** reachable from HEAD but not from the session's marker -- the
   HEAD recorded when the session started (by the SessionStart hook) or by
-  the previous scan. One entry per commit: subject, branch, files, and the
-  SHA as `source.commit`, so review can check the claim against git.
+  the previous scan. One entry per commit written in this clone: subject,
+  branch, files, and the SHA as `source.commit`, so review can check the
+  claim against git. A merge made here gets none and a revert is not
+  quoted, since git copies their messages from other commits; nor is the
+  message of someone else's commit that was changed here. Commits a pull,
+  merge or pick brought share one entry that gives their number and range
+  and quotes none of their text.
 - **Finished tasks** owned by this session (`work_finish` recorded their
   branch, base, and final SHA): one entry per task with the commit count,
   the `base..final` range, the claimed paths, and up to five subjects.
@@ -22,8 +27,10 @@ Why `Stop` (and `SessionEnd` as a final sweep), not `PostToolUse`:
 
 - `Stop` fires once per assistant turn, so the frequency is bounded by the
   conversation, not by tool calls, and the common case -- HEAD unchanged,
-  no task finished -- costs one repository resolution (two git
-  calls, no `status`) and two small JSON reads.
+  no task finished -- costs one repository resolution (three git
+  calls, no `status`) and two small JSON reads. While the repository has a
+  linked worktree, the reflog is read too: it says which commits were made
+  here, and the worktree's part of it is deleted with the worktree.
 - It fires after *every* turn, so progress survives a session that is later
   killed by a quota limit or a crash, which `SessionEnd` alone would miss
   (that is exactly how the previous attempt at this hook was lost).
@@ -36,7 +43,8 @@ Why `Stop` (and `SessionEnd` as a final sweep), not `PostToolUse`:
   hostage.
 
 No model, no socket, no index build. The only writes are one append to the
-project's `inbox.jsonl` and the session marker under `~/.agent-harness/work/`.
+project's `inbox.jsonl` and, under `~/.agent-harness/work/`, the session marker
+and, while there is a linked worktree, the list of the commits made here.
 """
 
 from __future__ import annotations
@@ -67,9 +75,9 @@ def _import_harness():
     root = str(Path(__file__).resolve().parents[2])
     if sys.path[:1] != [root]:
         sys.path.insert(0, root)
-    from harness import memory_store, work
+    from harness import local_commits, memory_store, work
 
-    return memory_store, work
+    return local_commits, memory_store, work
 
 
 @dataclass
@@ -117,6 +125,30 @@ def commit_entry(commit, branch: str | None, project_id: str, task_id: str | Non
     }
 
 
+def arrived_entry(shas: list[str], more: bool, branch: str | None, project_id: str, known: bool = True) -> dict:
+    """One proposed entry for the commits, newest first, with no record of being made here.
+
+    Not `known` when git could not say which commits were made here.
+    """
+    where = f" on {branch}" if branch else ""
+    newest, oldest = _short(shas[0]), _short(shas[-1])
+    span = newest if newest == oldest else f"{oldest} to {newest}"
+    origin = (" not recorded as made in this clone (pull, merge, pick or checkout)" if known
+              else ", and git could not say which of them were made in this clone")
+    return {
+        "type": "discovery",
+        "scope": "project",
+        "status": "proposed",
+        "confidence": "inferred",
+        "summary": (
+            f"HEAD{where} gained {len(shas)}{' or more' if more else ''} commit(s){origin}: {span}. "
+            "Their messages are not quoted; read them with git log."
+        ),
+        "source": {"project": project_id, "commit": shas[0]},
+        "tags": [PROGRESS_TAG, "arrived"],
+    }
+
+
 def task_entry(task, count: int | None, subjects: list[str], project_id: str) -> dict:
     """One proposed entry for one finished task, with its git evidence."""
     span = f"{_short(task.base_sha)}..{_short(task.final_sha)}" if task.final_sha else f"from {_short(task.base_sha)}"
@@ -139,6 +171,39 @@ def task_entry(task, count: int | None, subjects: list[str], project_id: str) ->
         "source": source,
         "tags": [PROGRESS_TAG, "task-finished", task.id],
     }
+
+
+def _own_commits(local_commits, work, git, base: str, shas: list[str], made: dict, used: set[str]) -> list:
+    """The newest of `shas` that were made here, as they may be quoted.
+
+    Without the files that a local squash merge took from someone else's
+    branch, and without a message that may be someone else's.
+    """
+    own = [sha for sha in shas if sha in made and made[sha].kind != local_commits.MERGE][:COMMIT_LIMIT]
+    written = local_commits.written_by(git, {sha: made[sha].before for sha in own}) or {}
+    taken = local_commits.taken(git, base, written, made, [*used, *local_commits.last_fetched(git)])
+    instead = {local_commits.REVERT: "undid an earlier commit", local_commits.EDITED: "changed a commit from elsewhere"}
+    return [
+        work.Commit(
+            sha=sha,
+            subject=instead.get(made[sha].kind, made[sha].subject),
+            files=() if made[sha].kind == local_commits.REVERT
+            else tuple(path for path, blob in written.get(sha, {}).items() if (path, blob) not in taken),
+        )
+        for sha in own
+    ]
+
+
+def _git_or_none(work, root: Path, env: dict[str, str]):
+    """`work._git` for `local_commits`, which takes None for a failed call."""
+
+    def run(*args: str, **kwargs: Any) -> str | None:
+        try:
+            return work._git(root, *args, env=env, **kwargs)
+        except work.WorkError:
+            return None
+
+    return run
 
 
 def _already_recorded(memory_store, memory_dir: Path) -> tuple[set[str], set[str]]:
@@ -178,7 +243,7 @@ def _scan(project_root: Path, session_id: str, result: Scan, now) -> None:
     if not _enrolled_marker_exists(project_root):
         result.skipped = "project is not enrolled"
         return
-    memory_store, work = _import_harness()
+    local_commits, memory_store, work = _import_harness()
     memory_dir = memory_store.project_memory_dir(project_root)
     if not memory_dir.is_dir() or not memory_store.is_trusted_store(project_root):
         result.skipped = "project is not enrolled"
@@ -196,6 +261,16 @@ def _scan(project_root: Path, session_id: str, result: Scan, now) -> None:
     done_tasks = [t for t in own_tasks if t.status == work.DONE and t.id not in reported_tasks]
     seen_commits, seen_tasks = _already_recorded(memory_store, memory_dir) if (done_tasks or base) else (set(), set())
 
+    git = local_commits.within(_git_or_none(work, repo.root, local_commits.NO_FETCH), local_commits.SEARCH_S)
+    linked = any((repo.common_git_dir / "worktrees").glob("*"))
+    made: dict = {}
+    used: set[str] = set()
+    known = True
+    if done_tasks or linked or (base and base != repo.head):
+        found = local_commits.written_here(git, work.noted_commits(repo))
+        known = found is not None
+        made, used = found or (made, used)
+
     entries: list[dict] = []
     task_commit_shas: set[str] = set()
     for task in done_tasks:
@@ -206,11 +281,12 @@ def _scan(project_root: Path, session_id: str, result: Scan, now) -> None:
         subjects: list[str] = []
         if task.final_sha:
             try:
-                log = work.commit_log(repo.root, task.base_sha, task.final_sha, limit=COMMIT_LIMIT)
+                shas = work.commit_ids(repo.root, task.base_sha, task.final_sha)
+                own = _own_commits(local_commits, work, git, task.base_sha, shas, made, used)
+                subjects = [commit.subject for commit in own]
             except work.WorkError:
-                log = []
-            subjects = [c.subject for c in log]
-            task_commit_shas.update(c.sha for c in log)
+                shas = []
+            task_commit_shas.update(shas)
         entries.append(task_entry(task, count, subjects, project_id))
 
     # Then commits since the marker. No marker means no base: record HEAD
@@ -218,13 +294,20 @@ def _scan(project_root: Path, session_id: str, result: Scan, now) -> None:
     if base and base != repo.head:
         task_id = {t.branch: t.id for t in own_tasks}.get(repo.current_branch or "")
         try:
-            commits = work.commit_log(repo.root, base, repo.head, limit=COMMIT_LIMIT)
+            shas = work.commit_ids(repo.root, base, repo.head)
         except work.WorkError:
-            commits = []  # the base is gone (rewritten history); start over from HEAD
-        for commit in commits:
-            if commit.sha in seen_commits or commit.sha in task_commit_shas:
-                continue
+            shas = []  # the base is gone (rewritten history); start over from HEAD
+        new = [sha for sha in shas if sha not in task_commit_shas]
+        unseen = [sha for sha in new if sha not in seen_commits]
+        for commit in _own_commits(local_commits, work, git, base, unseen, made, used):
             entries.append(commit_entry(commit, repo.current_branch, project_id, task_id))
+        # The newest of an earlier group is recorded: what that one can reach was in it.
+        groups = [f"^{sha}" for sha in new if sha in seen_commits and sha not in made]
+        rest = git("rev-list", repo.head, f"^{base}", *groups) if groups else None
+        arrived = [sha for sha in new if sha not in made and (rest is None or sha in rest)]
+        if arrived:
+            more = len(shas) == work.MAX_COMMIT_IDS
+            entries.append(arrived_entry(arrived, more, repo.current_branch, project_id, known))
 
     if entries:
         memory_store.append_entries(entries, directory=memory_dir, now=now)
@@ -241,6 +324,8 @@ def _scan(project_root: Path, session_id: str, result: Scan, now) -> None:
             "last_scan": memory_store.format_ts(now or datetime.now(timezone.utc)),
         },
     )
+    if linked:
+        work.note_commits(repo, made)
 
 
 def main() -> int:

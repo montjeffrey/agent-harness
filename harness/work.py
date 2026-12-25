@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -25,13 +26,15 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Iterator
 
-from harness import memory_claims, memory_store
+from harness import local_commits, memory_claims, memory_store
 
 SCHEMA_VERSION = 1
 TASK_PREFIX = "work"
 ACTIVE = "active"
 DONE = "done"
 WORKTREE_MODES = ("auto", "always", "never")
+MAX_COMMIT_IDS = 10_000
+MAX_NOTED_COMMITS = 2000
 
 
 class WorkError(ValueError):
@@ -83,11 +86,13 @@ class Task:
     final_sha: str | None = None
 
 
-def _git(directory: Path, *args: str) -> str:
+def _git(
+    directory: Path, *args: str, stdin: str | None = None, env: dict[str, str] | None = None, timeout: float = 30,
+) -> str:
     """Run a fixed-shape Git command and return stdout, never through a shell.
 
-    ``stdin=DEVNULL`` is a second guard. These commands also run inside the
-    long-lived stdio MCP server (the ``work_*`` tools), which keeps its JSON-RPC
+    ``stdin=DEVNULL``, unless there is text to send, is a second guard. These
+    commands also run inside the long-lived stdio MCP server (the ``work_*`` tools), which keeps its JSON-RPC
     pipe on a private handle (``mcp_server._claim_protocol_pipes``). A git child
     that inherited that pipe would block before git starts -- GIT_TRACE never
     emits a line -- until the timeout below fires.
@@ -103,13 +108,14 @@ def _git(directory: Path, *args: str) -> str:
     try:
         result = subprocess.run(
             ["git", "-C", str(directory), *args],
-            stdin=subprocess.DEVNULL,
+            **({"stdin": subprocess.DEVNULL} if stdin is None else {"input": stdin}),
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
+            env={**os.environ, **(env or {})},
             check=False,
-            timeout=30,
+            timeout=timeout,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise WorkError(f"could not run git: {exc}") from exc
@@ -591,18 +597,53 @@ def _final_sha(repo: Repository, task: Task) -> str | None:
     return None
 
 
+def _noted_path(repo: Repository) -> Path:
+    return state_dir(repo) / "commits.json"
+
+
+def noted_commits(repo: Repository) -> dict[str, local_commits.Made]:
+    """The commits written in this clone that `note_commits` wrote down."""
+    try:
+        data = json.loads(_noted_path(repo).read_text(encoding="utf-8"))
+        return {
+            sha: local_commits.Made(int(at), str(kind), str(before), tuple(author), str(subject), str(replaced))
+            for sha, (at, kind, before, author, subject, replaced) in data.items()
+        }
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def note_commits(repo: Repository, made: dict[str, local_commits.Made]) -> None:
+    """Write down which commits were written in this clone, the newest of them.
+
+    Git says so only in its reflogs, and deletes those of a task's worktree
+    and branch with them.
+    """
+    noted = noted_commits(repo)
+    newest = dict(sorted((noted | made).items(), key=lambda item: item[1].at)[-MAX_NOTED_COMMITS:])
+    if newest == noted:
+        return
+    path = _noted_path(repo)
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    tmp.write_text(json.dumps(newest) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
 def finish(directory: Path, task_id: str, session_id: str, now: datetime | None = None) -> Task:
     """Mark an active task complete and release its path claims; retain Git artifacts.
 
     Records git evidence on the task -- ``final_sha``, the tip of the task
     branch at this moment, next to the ``branch`` and immutable ``base_sha``
-    recorded at start -- and nothing else. It never rebases, merges, checks
-    out, or removes a branch or worktree: those remain explicit human
-    integration steps (ADR 0002).
+    recorded at start -- and writes down which commits were made in this clone
+    (`note_commits`). It never rebases, merges, checks out, or removes a branch
+    or worktree: those remain explicit human integration steps (ADR 0002).
     """
     if not session_id.strip():
         raise WorkError("session_id is required to finish a task")
     repo = repository_for(directory)
+    # Before the lock: a long reflog takes a while to read, and others may wait for it.
+    with contextlib.suppress(WorkError, OSError):  # evidence, like the tip: never worth a claim
+        note_commits(repo, local_commits.written_here(functools.partial(_git, repo.root), noted_commits(repo))[0])
     with _state_lock(repo):
         tasks = _load_tasks(repo)
         for index, task in enumerate(tasks):
@@ -612,12 +653,13 @@ def finish(directory: Path, task_id: str, session_id: str, now: datetime | None 
                 raise WorkError(f"{task_id} is already {task.status}")
             if task.session_id != session_id.strip():
                 raise WorkError(f"{task_id} belongs to session {task.session_id!r}, not {session_id!r}")
+            final_sha = _final_sha(repo, task)
             finished = Task(
                 **{
                     **asdict(task),
                     "status": DONE,
                     "finished_at": _now(now),
-                    "final_sha": _final_sha(repo, task),
+                    "final_sha": final_sha,
                 }
             )
             tasks[index] = finished
@@ -642,28 +684,16 @@ class Commit:
     files: tuple[str, ...]
 
 
-def commit_log(directory: Path, base_sha: str, head: str = "HEAD", limit: int = 20) -> list[Commit]:
-    """Commits reachable from ``head`` but not ``base_sha``, newest first.
+def commit_ids(directory: Path, base_sha: str, head: str = "HEAD", limit: int = MAX_COMMIT_IDS) -> list[str]:
+    """Ids of the commits reachable from ``head`` but not ``base_sha``, newest first.
 
     Bounded by ``limit`` so a base that turns out to be unrelated (a branch
     switch since it was recorded) cannot turn one hook run into a walk of
-    the whole history. Merge commits list no files, which is accurate.
+    the whole history.
     """
     if not base_sha.strip():
         return []
-    output = _git(
-        directory, "log", "--format=%x1e%H%x1f%s", "--name-only", f"-n{int(limit)}",
-        f"{base_sha.strip()}..{head}", "--",
-    )
-    commits: list[Commit] = []
-    for block in output.split("\x1e"):
-        lines = block.strip("\n").splitlines()
-        if not lines or "\x1f" not in lines[0]:
-            continue
-        sha, subject = lines[0].split("\x1f", 1)
-        files = tuple(line.strip() for line in lines[1:] if line.strip())
-        commits.append(Commit(sha=sha.strip(), subject=subject.strip(), files=files))
-    return commits
+    return _git(directory, "rev-list", f"-n{int(limit)}", f"{base_sha.strip()}..{head}", "--").split()
 
 
 def commit_count(directory: Path, base_sha: str, head: str) -> int | None:

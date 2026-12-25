@@ -279,6 +279,15 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 
 ### Changed
 
+- Session hand-offs and progress notes credit a session only with commits and
+  files made in this clone. What a pull, merge or checkout brought is counted
+  separately, without its file names or messages. Git's reflog says which
+  commits were made here, so with the reflog turned off no commit is credited,
+  nor is one that a tool writes without `git commit`. While there is a linked
+  worktree, and when a task is finished, the commits made here are listed with
+  author and mail address under `~/.agent-harness/work/`. A file that was never
+  committed and is still there is no longer called deleted when Git ignores it
+  by now or its folder has become a repository.
 - Task changes and graph takeover use system locks, which the operating system
   frees when the holder ends. The lock file of an earlier version, another user
   or another machine counts for five minutes, that of a graph takeover for 30
