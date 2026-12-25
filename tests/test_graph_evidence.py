@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from harness import graph_evidence, memory_graph
+from harness import graph_evidence, memory_graph, memory_store
 
 
 def _entry(entry_id: str, type: str, status: str, summary: str) -> dict:
@@ -104,3 +104,13 @@ def test_malformed_timestamp_is_deterministic_lowest_recency() -> None:
     ], index)
 
     assert evidence["dated"].score > evidence["malformed"].score
+
+
+def test_an_evidence_line_carries_the_label_of_its_entry() -> None:
+    note = _entry("d1", "reference", "accepted", "README.md: runs `build_packet`.")
+    document = {"file": "README.md", "digest": "sha256:0"}
+    for source, label in (
+        (document, f"({memory_store.DOCUMENT_FLAG}) "), ({**document, "manual": True}, ""), ({"auto": True}, "(auto) "),
+    ):
+        lines = graph_evidence.NodeEvidence(decisions=({**note, "source": source},)).lines()
+        assert lines == [f"  memory accepted decision/reference: d1 -- {label}README.md: runs `build_packet`."]
