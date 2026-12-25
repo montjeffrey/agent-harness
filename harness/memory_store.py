@@ -573,11 +573,17 @@ def append_entries(
                 rec["id"] = f"mem-{day}-{counter:03d}"
                 counter += 1
 
-        path = directory / "inbox.jsonl"
-        with path.open("a", encoding="utf-8") as fh:
-            for rec in normalized:
-                fh.write(json.dumps(rec, ensure_ascii=False))
-                fh.write("\n")
+        lines = "".join(json.dumps(rec, ensure_ascii=False) + "\n" for rec in normalized)
+        with (directory / "inbox.jsonl").open("ab+") as fh:
+            # A write cut short leaves half a line. Ending it first keeps this
+            # record whole; the half line is skipped by every reader.
+            if fh.seek(0, os.SEEK_END):
+                fh.seek(-1, os.SEEK_END)
+                if fh.read(1) != b"\n":
+                    lines = "\n" + lines
+            fh.write(lines.encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
     return len(normalized)
 
 
@@ -588,15 +594,29 @@ def read_lines(directory: Path) -> list[str]:
     needs to see the lines `iter_entries` filters out (malformed JSON, a
     future schema version) so it can carry them across untouched instead of
     silently deleting them. An unreadable or missing file yields ``[]``.
+
+    Split on line feeds alone: a string may hold U+2028 and other characters
+    `str.splitlines` would also break at. A byte that is not UTF-8 becomes a
+    lone surrogate, which `write_lines` turns back into that byte.
     """
     path = Path(directory) / "inbox.jsonl"
     if not path.is_file():
         return []
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_bytes().decode("utf-8", errors="surrogateescape")
     except OSError:
         return []
-    return [line for line in text.splitlines() if line.strip()]
+    return [line for line in text.split("\n") if line.strip()]
+
+
+def is_utf8(line: str) -> bool:
+    """Whether a line from `read_lines` held only UTF-8. Changing the entry on
+    any other line would lose the bytes its letters are made of."""
+    try:
+        line.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def write_lines(lines: Iterable[str], directory: Path) -> int:
@@ -610,16 +630,20 @@ def write_lines(lines: Iterable[str], directory: Path) -> int:
     The sibling comes from `atomic_sibling` rather than a name derived from
     the destination: two writers rewriting one inbox otherwise share a single
     `inbox.jsonl.tmp` and interleave their lines into it.
+
+    A line the file already has keeps its bytes, whatever their encoding. A
+    new line has to be UTF-8, or ValueError is raised and nothing is written.
     """
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "inbox.jsonl"
+    present = set(read_lines(directory))
     written = 0
     with atomicwrite.atomic_sibling(path) as tmp:
-        with tmp.open("w", encoding="utf-8") as fh:
+        with tmp.open("wb") as fh:
             for line in lines:
-                fh.write(line)
-                fh.write("\n")
+                fh.write(line.encode("utf-8", errors="surrogateescape" if line in present else "strict"))
+                fh.write(b"\n")
                 written += 1
     return written
 
@@ -659,9 +683,11 @@ def rewrite_entries(
 
 def parse_entry(line: str) -> dict | None:
     """The entry on one inbox line as readers get it, or None when the line is
-    malformed or of an unknown schema version."""
+    malformed or of an unknown schema version. Bytes that are not UTF-8 read as
+    U+FFFD, which can be printed, hashed and indexed."""
+    line = line.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace")
     try:
-        rec = json.loads(line)
+        rec = json.loads(line.strip())
     except json.JSONDecodeError:
         return None
     if not isinstance(rec, dict) or rec.get("schema") != SCHEMA_VERSION:
@@ -684,19 +710,7 @@ def iter_entries(
     silently skipped -- never raised -- so one corrupt line never blocks
     reading the rest of the store.
     """
-    path = Path(directory) / "inbox.jsonl"
-    if not path.is_file():
-        return
-
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return
-
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
+    for line in read_lines(directory):
         rec = parse_entry(line)
         if rec is None:
             continue

@@ -40,6 +40,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import io
 import os
 import sys
 from pathlib import Path
@@ -1148,6 +1149,10 @@ def _touch_registry(args: argparse.Namespace) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv if argv is not None else sys.argv[1:])
+    # A piped stdout on Windows has a code page, where `print` raises on the
+    # first character of a note that is outside it.
+    if isinstance(sys.stdout, io.TextIOWrapper) and sys.stdout.errors == "strict":
+        sys.stdout.reconfigure(errors="replace")
     _touch_registry(args)
     return _COMMANDS[args.command](args)
 

@@ -59,6 +59,7 @@ start snapshot, and the line that keeps the store out of git where it is missing
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
@@ -689,6 +690,10 @@ def main(argv: list[str] | None = None) -> int:
         start_daily_telemetry()
         text = emit(root, session_id) + navigation_hint(root) + low_memory_notice()
         if text:
+            # On Windows a character outside the code page of the pipe would
+            # otherwise cost the session the whole text.
+            if isinstance(sys.stdout, io.TextIOWrapper) and sys.stdout.errors == "strict":
+                sys.stdout.reconfigure(errors="replace")
             sys.stdout.write(text)
     except Exception:  # noqa: BLE001 -- see rule 1 in the module docstring
         return 0

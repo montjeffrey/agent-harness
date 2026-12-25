@@ -872,7 +872,7 @@ def _splice_inbox(
     kept: list[str] = []
     for line in raw_lines:
         try:
-            record = json.loads(line)
+            record = json.loads(line) if memory_store.is_utf8(line) else None
         except (ValueError, TypeError):
             kept.append(line)
             continue
@@ -932,7 +932,10 @@ def compact(project_root: Path, now: datetime | None = None) -> CompactResult:
     with compact_lock(directory, now=now):
         with memory_store.writer_lock(directory):
             raw_lines = memory_store.read_lines(directory)
-            entries = list(memory_store.iter_entries(directory))
+            # An entry with bytes that are not UTF-8 takes no part: a merged,
+            # archived or promoted copy would have lost them.
+            readable = map(memory_store.parse_entry, filter(memory_store.is_utf8, raw_lines))
+            entries = [entry for entry in readable if entry is not None]
 
             duplicates, merged_survivors = resolve_duplicates(entries)
             removed_ids = {str(e.get("id") or "") for e in entries if is_terminal(e)} | duplicates
