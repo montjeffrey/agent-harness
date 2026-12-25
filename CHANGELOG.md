@@ -254,6 +254,9 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
   made. One that was rewritten, reviewed or removed meanwhile is left alone, and
   so is a duplicate whose original was. A document that is ingested again after a
   change gets its new pointer accepted.
+- With automatic refresh on, a graph file that is lost, cut short or damaged
+  after a good refresh is reported at every session start. It is built again
+  once an hour has passed since that refresh.
 - Semantic search failed after a new install, with "no attribute
   'enable_truncation'": tokenizers 1.0.0 (2026-12-15) removed a method that
   chromadb calls. The `semantic` extra now asks for `tokenizers<1`. Installing
