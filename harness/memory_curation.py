@@ -144,7 +144,7 @@ def curate(project_root: Path, now: datetime | None = None) -> CurationResult:
     directory = memory_store.project_memory_dir(root)
     entries = list(memory_store.iter_entries(directory))
     proposed = [entry for entry in entries if entry.get("status") == "proposed"]
-    seen: dict[tuple[object, object, str], str] = {}
+    seen: dict[tuple[object, object, str], dict] = {}
     accepted: list[str] = []
     rejected: list[str] = []
     pending: list[tuple[str, str]] = []
@@ -179,25 +179,29 @@ def curate(project_root: Path, now: datetime | None = None) -> CurationResult:
                     directory,
                     entry_id,
                     "reject",
-                    note=f"automatic curation: exact duplicate of {first}",
+                    note=f"automatic curation: exact duplicate of {first['id']}",
                     now=now,
+                    expected=entry,
+                    duplicate_of=first,
                 )
             except (LookupError, ValueError):
                 pending.append((entry_id, DUPLICATE_KEPT))
                 continue
             rejected.append(entry_id)
             continue
-        seen[key] = entry_id
 
         reason = pointer_reason(entry, root)
+        if reason in (None, NEEDS_HUMAN_EVIDENCE):  # not a pointer that no longer holds
+            seen[key] = entry
         if reason is None:
             try:
-                memory_review.apply_review(
+                review = memory_review.apply_review(
                     directory, entry_id, "accept", now=now, auto=True, expected=entry
                 )
             except (LookupError, ValueError):
                 pending.append((entry_id, AUTO_ACCEPT_REFUSED))
                 continue
+            seen[key] = review.entry
             accepted.append(entry_id)
         elif reason == NEEDS_HUMAN_EVIDENCE and may_auto_accept():
             if entry.get("type") == "relationship":
@@ -207,7 +211,7 @@ def curate(project_root: Path, now: datetime | None = None) -> CurationResult:
                 pending.append((entry_id, NOT_AGENT_NOTE))
                 continue
             try:
-                memory_review.apply_review(
+                review = memory_review.apply_review(
                     directory,
                     entry_id,
                     "accept",
@@ -222,6 +226,7 @@ def curate(project_root: Path, now: datetime | None = None) -> CurationResult:
                 # Either way it is reported, not dropped.
                 pending.append((entry_id, AUTO_ACCEPT_REFUSED))
                 continue
+            seen[key] = review.entry
             auto_accepted.append(entry_id)
         else:
             pending.append((entry_id, reason))

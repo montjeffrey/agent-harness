@@ -368,6 +368,7 @@ def apply_review(
     now: datetime | None = None,
     auto: bool = False,
     expected: dict | None = None,
+    duplicate_of: dict | None = None,
 ) -> ReviewResult:
     """Apply `action` to `entry_id` in the store at `directory`.
 
@@ -385,7 +386,8 @@ def apply_review(
     `expected` is the record as the caller saw it when deciding to act. When
     given, the transition is refused unless the entry still reads exactly
     that way under the lock, so a decision made on a snapshot is never
-    applied to a record someone has since rewritten.
+    applied to a record someone has since rewritten. `duplicate_of` is, in the
+    same way, the record that makes this one a duplicate: it has to stand still.
     """
     now = now or datetime.now(timezone.utc)
     with memory_store.writer_lock(directory):
@@ -394,6 +396,10 @@ def apply_review(
             raise ValueError(
                 f"{entry_id} changed since it was checked; leaving it for the next pass"
             )
+        if duplicate_of is not None:
+            at = _find_line(lines, duplicate_of["id"])
+            if at is None or memory_store.parse_entry(lines[at]) != duplicate_of:
+                raise ValueError(f"what {entry_id} repeats changed since it was checked")
         updated, created = _plan_transition(
             original, action,
             summary=summary, note=note, commit=commit, file=file,

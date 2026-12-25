@@ -250,6 +250,10 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
   `diff` and `start` used to stop with an error when a change or a base branch
   held a character outside the console's code page, such as `→` on a piped
   Windows console.
+- Curation accepts or rejects an entry only as it read when the decision was
+  made. One that was rewritten, reviewed or removed meanwhile is left alone, and
+  so is a duplicate whose original was. A document that is ingested again after a
+  change gets its new pointer accepted.
 - Semantic search failed after a new install, with "no attribute
   'enable_truncation'": tokenizers 1.0.0 (2026-12-15) removed a method that
   chromadb calls. The `semantic` extra now asks for `tokenizers<1`. Installing
