@@ -25,7 +25,7 @@ from collections.abc import Collection, Iterable
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Iterator
+from typing import Iterator, NamedTuple
 
 from harness import console, local_commits, memory_claims, memory_store
 
@@ -447,13 +447,37 @@ def uncommitted(folder: Path, lost: Collection[str], pathspecs: Iterable[str] = 
     return taken
 
 
+_ABSENT, _GITLINK = "000000", "160000"  # modes in a Git tree: no such path, and a submodule
+
+
+class _Change(NamedTuple):
+    old_mode: str
+    new_mode: str
+    old_id: str
+    new_id: str
+    path: str
+
+
 def _listed(folder: Path, *args: str) -> list[str]:
     """What Git prints with ``-z``; a name of any bytes comes back so that it can be looked up."""
     return [field for field in _git(folder, *args, errors="surrogateescape").split("\0") if field]
 
 
+def _changes(folder: Path, old: str, new: str) -> list[_Change]:
+    """The paths that differ between two commits; a submodule's own settings never hide one."""
+    fields = _listed(folder, "diff-tree", "-r", "-z", "--raw", "--no-renames", "--ignore-submodules=none", old, new)
+    return [_Change(*meta.lstrip(":").split()[:4], path) for meta, path in zip(fields[::2], fields[1::2])]
+
+
+def _taken(folder: Path) -> bool:
+    """Whether something else stands in the place of a submodule's folder."""
+    return os.path.islink(folder) or (os.path.exists(folder) and not os.path.isdir(folder))
+
+
 def _every_file(folder: Path) -> set[str]:
-    """The files and links below a folder, and what in it cannot be read."""
+    """The files and links below a folder, and what in it cannot be read; "" is what stands in its place."""
+    if _taken(folder):
+        return {""}
     found: set[str] = set()
 
     def unread(error: OSError) -> None:
@@ -474,17 +498,62 @@ def _untracked(folder: Path) -> set[str]:
     return own
 
 
-def _files_in_the_way(folder: Path, old: str, new: str) -> list[str]:
-    """Where the new commit adds something at, above or inside a file or link that Git does not track."""
-    own = {path.rstrip("/") for path in _untracked(folder)}
+def _own_files(folder: Path) -> set[str]:
+    """What stands in the folder of a submodule, or in its place, and is in none of its commits."""
+    if _taken(folder) or not os.path.exists(folder / ".git"):  # not checked out here
+        return _every_file(folder)
+    changed = ("status", "--porcelain", "-z", "--untracked-files=no", "--ignore-submodules=all", "--no-renames")
+    try:
+        own = _untracked(folder)
+        own.update(entry[3:] for entry in _listed(folder, *changed))
+        tracked = _listed(folder, "ls-files", "-z", "--stage", "-v")
+    except WorkError:  # no repository that can be read
+        return _every_file(folder)
+    for (tag, mode, *_), path in ((meta.split(), path) for meta, _, path in (line.partition("\t") for line in tracked)):
+        if mode == _GITLINK:
+            own.update(f"{path}/{name}" for name in _own_files(folder / path))
+        elif (tag == "S" or tag.islower()) and os.path.lexists(folder / path):
+            own.add(path)  # Git was told not to look at it, so it does not say whether it changed
+    if (folder / ".git").is_dir():  # its whole history
+        own.add(".git")
+    return own
+
+
+def _files_in_the_way(folder: Path, changes: list[_Change], recurse: bool, refused: bool = False) -> list[str]:
+    """Where the new commit has something at, above or inside a file or link that no commit has.
+
+    Files that Git does not track count, and so do the own files of submodules
+    that leave and what stands in the place of a submodule. Git looks for the
+    first kind itself, but it replaces the others. Under ``submodule.recurse``
+    a submodule that moves or is added gets the files of its commit as well.
+    Once Git has ``refused``, all files of submodules that leave count: to Git
+    they are untracked.
+    """
+    own = _untracked(folder)
+    for change in changes:
+        if change.old_mode == _GITLINK != change.new_mode:
+            files = (_every_file if refused else _own_files)(folder / change.path)
+            own.update(f"{change.path}/{path}" for path in files)
+        elif change.old_mode == _GITLINK and _taken(folder / change.path):
+            own.add(change.path)
+    own = {path.rstrip("/") for path in own}
     folders: set[str] = set()
     for path in own:
         while (path := path.rpartition("/")[0]) and path not in folders:
             folders.add(path)
 
     found: dict[str, None] = {}
-    for at in _listed(folder, "diff-tree", "-r", "-z", "--name-only", "--no-renames", "--diff-filter=A", old, new):
-        if at in folders:
+    for change in changes:
+        if change.old_mode not in (_ABSENT, _GITLINK) or change.new_mode == _ABSENT:
+            continue
+        at = change.path
+        if change.old_mode == change.new_mode:  # a submodule at another commit
+            inside = folder / at
+            if recurse and at not in own and os.path.exists(inside / ".git"):
+                with contextlib.suppress(WorkError):  # a commit that is not here: Git refuses to move to it
+                    moved = _files_in_the_way(inside, _changes(inside, change.old_id, change.new_id), recurse)
+                    found.update((f"{at}/{path}", None) for path in moved)
+        elif at in folders and (recurse or change.new_mode != _GITLINK):  # else Git leaves the folder as it is
             found[at] = None
         while at:  # a file or link can stand where the commit has a folder
             if at in own:
@@ -498,23 +567,29 @@ def _switch(repo: Repository, branch: str, sha: str) -> list[str]:
 
     Returns what forbids it, if anything; the checkout is then as it was. Git
     itself refuses, as a whole, a switch that would replace files it does not
-    track, here the ignored ones too.
+    track, here the ignored ones too; only submodules need a look before.
     A switch that fails for another reason, or is interrupted, leaves no branch.
     """
+    changes = _changes(repo.root, repo.head, sha) if sha != repo.head else []
     in_the_way: list[str] = []
-    _git(repo.root, "branch", branch, sha)  # `switch -c` would create it after it changed the files
-    try:
-        _git(repo.root, "switch", "--no-overwrite-ignore", branch)
-    except BaseException as exc:
-        if _git(repo.root, "branch", "--show-current") == branch:  # it was done, and a hook failed after it
+    recurse = False
+    if any(_GITLINK in (change.old_mode, change.new_mode) for change in changes):
+        recurse = _git(repo.root, "config", "--type=bool", "--default=false", "--get", "submodule.recurse") == "true"
+        in_the_way = _files_in_the_way(repo.root, changes, recurse)
+    if not in_the_way:
+        _git(repo.root, "branch", branch, sha)  # `switch -c` would create it after it changed the files
+        try:
+            _git(repo.root, "switch", "--no-overwrite-ignore", branch)
+        except BaseException as exc:
+            if _git(repo.root, "branch", "--show-current") == branch:  # it was done, and a hook failed after it
+                with contextlib.suppress(WorkError):
+                    _git(repo.root, "switch", "--no-overwrite-ignore", repo.current_branch)
+            elif isinstance(exc, WorkError) and not _working_tree_dirty(repo):  # else it stopped half-way
+                in_the_way = _files_in_the_way(repo.root, changes, recurse, refused=True)
             with contextlib.suppress(WorkError):
-                _git(repo.root, "switch", "--no-overwrite-ignore", repo.current_branch)
-        elif isinstance(exc, WorkError) and not _working_tree_dirty(repo):  # else it stopped half-way
-            in_the_way = _files_in_the_way(repo.root, repo.head, sha)
-        with contextlib.suppress(WorkError):
-            _git(repo.root, "branch", "-D", branch)
-        if not in_the_way:
-            raise
+                _git(repo.root, "branch", "-D", branch)
+            if not in_the_way:
+                raise
     return in_the_way
 
 
