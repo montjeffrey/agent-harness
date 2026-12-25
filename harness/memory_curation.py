@@ -27,9 +27,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
-from harness import memory_compact, memory_ingest, memory_policy, memory_review, memory_store
+from harness import (
+    memory_compact,
+    memory_ingest,
+    memory_policy,
+    memory_review,
+    memory_store,
+    repo_text,
+)
 
 MAX_EXCEPTIONS = 10
 
@@ -97,32 +104,18 @@ class CurationResult:
         return "memory curation: " + "; ".join(pieces) if pieces else None
 
 
-def _source_path(root: Path, value: object) -> Path | None:
-    """Return a safe in-repository source path, never following ``..`` out."""
-    if not isinstance(value, str) or not value.strip():
-        return None
-    relative = PurePosixPath(value)
-    if relative.is_absolute() or ".." in relative.parts or str(relative) in {"", "."}:
-        return None
-    try:
-        candidate = (Path(root).resolve() / Path(*relative.parts)).resolve()
-        return candidate if candidate.is_relative_to(Path(root).resolve()) else None
-    except OSError:
-        return None
-
-
 def pointer_reason(entry: dict, project_root: Path) -> str | None:
     """Return why an ingested pointer is not currently verifiable, else ``None``."""
     tags = entry.get("tags") or []
     source = entry.get("source")
     if memory_ingest.INGEST_TAG not in tags or not isinstance(source, dict):
         return NEEDS_HUMAN_EVIDENCE
-    path = _source_path(project_root, source.get("file"))
-    digest = source.get("digest")
-    if path is None or not isinstance(digest, str):
+    file, digest = source.get("file"), source.get("digest")
+    if not isinstance(file, str) or not isinstance(digest, str):
         return "ingested pointer has invalid source metadata"
+    path = repo_text.regular_file(project_root, file)
     try:
-        if not path.is_file() or path.stat().st_size > memory_ingest.MAX_FILE_BYTES:
+        if path is None or path.stat().st_size > memory_ingest.MAX_FILE_BYTES:
             return "source file is missing, unreadable, or too large"
         # Ingestion hashes decoded text after universal-newline translation.
         # Hash the same representation here; hashing raw bytes would mark a

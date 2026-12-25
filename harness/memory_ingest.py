@@ -47,7 +47,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from harness import memory_store
+from harness import memory_store, repo_text
 
 # Bounds. A repository with a thousand markdown files is not a reason to
 # propose a thousand entries -- the map stops being a map at that point, and
@@ -141,12 +141,7 @@ def _read_text(path: Path) -> str | None:
     Returns None rather than raising for every failure mode. Ingestion runs
     inside enrollment, and no single document is worth failing an enrollment.
     """
-    try:
-        if not path.is_file() or path.stat().st_size > MAX_FILE_BYTES:
-            return None
-        return path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
+    return repo_text.read_text(path.parent, path.name, MAX_FILE_BYTES)
 
 
 def _clean(text: str) -> str:
@@ -245,22 +240,18 @@ def discover(project_root: Path) -> list[tuple[Path, str]]:
     root = Path(project_root)
     found: list[tuple[Path, str]] = []
     seen: set[Path] = set()
-    try:
-        root_resolved = root.resolve()
-    except OSError:
-        return found
 
     def add(path: Path, kind: str) -> None:
         try:
             resolved = path.resolve()
         except OSError:
             return
-        # A link that leaves the repository would have its target's text
-        # copied into memory and scope.md, and so into every context packet
-        # sent to the model provider. Links that stay inside are harmless.
-        if resolved != root_resolved and root_resolved not in resolved.parents:
+        # A link would have its target's text copied into memory and scope.md,
+        # and so into every context packet sent to the model provider. One that
+        # stays inside the repository can still reach an ignored file.
+        if repo_text.regular_file(root, path.relative_to(root).as_posix()) is None:
             return
-        if resolved in seen or not path.is_file():
+        if resolved in seen:
             return
         seen.add(resolved)
         found.append((path, kind))

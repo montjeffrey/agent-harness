@@ -270,6 +270,9 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 
 ### Changed
 
+- A repository file is read for memory only when it is a regular file at its
+  own path, not through a link. A README or a `docs/` folder that is a link is
+  no longer ingested.
 - The harness's own MCP server runs without the `mcp` SDK: it speaks the
   protocol with the standard library (`harness/mcp_stdio.py`), so it starts
   faster and holds less memory. Tools, arguments and descriptions are the same.

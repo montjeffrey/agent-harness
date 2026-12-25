@@ -56,7 +56,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from harness import memory_store, work
+from harness import memory_store, repo_text, work
 
 HANDOFF_TAG = "handoff"
 SESSION_TAG_PREFIX = "session:"
@@ -500,10 +500,7 @@ def build_entries(
     findings = answer_lines(message)
     answer_md = next((c for c in changes if Path(c.path).name == ANSWER_FILE and c.status != "D"), None)
     if answer_md is not None:
-        try:
-            text = (project_root / answer_md.path).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            text = ""
+        text = repo_text.read_text(project_root, answer_md.path) or ""
         body = _flatten(" ".join(_strip_markdown(l) for l in _clean(text).splitlines() if l.strip()))
         if body:
             findings.append(f"{answer_md.path}: {body}")
