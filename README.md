@@ -924,15 +924,22 @@ must be split. A plan holds at most 200 packets.
 | `source` | `{commit, file, project, manual}` |
 
 Two trust rules are enforced in the store, so every writer inherits them: an
-**inferred** entry can never be recorded as accepted (review is what promotes
+**inferred** entry cannot be recorded as accepted (review is what promotes
 it), and an **accepted** entry needs real evidence -- a commit, a file, or an
 explicit `--manual` attestation. The project id attached to every entry is
-attribution, not evidence, and does not satisfy that rule. Anything that
-looks like a credential is rejected before it can reach an inbox.
+attribution, not evidence, and does not satisfy that rule. The one exception
+is the curation described below: it can accept an inferred entry, which is
+then marked `source.auto`, stays `inferred` and is shown with a label.
+Anything that looks like a credential is rejected before it can reach an
+inbox.
 
 Routine review is automated: SessionStart and `memory_context` run the same
 deterministic curation pass. It accepts only unchanged document pointers with
-a matching source digest and rejects exact duplicate proposals. Use
+a matching source digest and rejects exact duplicate proposals. An accepted
+pointer stays `inferred` and is shown as `(document text, unreviewed)`: the
+digest proves the document says it, not that it is right. `review accept`
+removes the label. A Purpose copied from the README carries the same kind of
+label until you delete the `Seeded from README.md` line in `scope.md`. Use
 `agent-harness-memory curate` or MCP `memory_curate` to inspect the bounded
 exception queue; that is the only memory review that needs human judgment.
 
@@ -1107,9 +1114,9 @@ Compaction is the only operation that removes entries, so its rules are narrow:
 - **Everything removed is archived first**, into
   `.agent-harness/memory/archive/YYYY-Www.md`. The file is appended to, never
   replaced, so a second run in the same ISO week cannot erase the first.
-- **Promotion is a copy, not a move.** Accepted decisions, discoveries, and
-  lessons are written into `durable.md` for human and Git review but *stay* in
-  the inbox, because retrieval reads durable knowledge out of the inbox.
+- **Promotion is a copy, not a move.** Decisions, discoveries, and lessons
+  that a person accepted are written into `durable.md` for human and Git review
+  but *stay* in the inbox, because retrieval reads durable knowledge out of it.
   Moving them would delete them from the context packet and the index.
   Promotion is idempotent by entry id.
 - **`active.md` is rewritten** with open work and recent decisions, bounded by

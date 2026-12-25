@@ -270,6 +270,11 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 
 ### Changed
 
+- Text taken from a README or decision record is labelled "document text,
+  unreviewed" until it is accepted in review. Until then it stays `inferred`
+  and is not copied to `durable.md` or `active.md`. Entries that an earlier
+  version accepted show the label until they are accepted once more; lines it
+  already copied to `durable.md` stay there without one.
 - A repository file is read for memory only when it is a regular file at its
   own path, not through a link. A README or a `docs/` folder that is a link is
   no longer ingested.

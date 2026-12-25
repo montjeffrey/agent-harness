@@ -225,16 +225,17 @@ def is_terminal(entry: Mapping) -> bool:
 def is_promotable(entry: Mapping) -> bool:
     """Whether `entry` is confirmed knowledge worth writing into `durable.md`.
 
-    An accepted entry carries evidence and a human's confirmation unless it
-    was accepted by the `auto` policy, which marks it `source.auto`. Those are
-    excluded: `durable.md` is the file a person reads and commits, so nothing
-    reaches it that no person has looked at. They remain accepted in the inbox
-    and are still served by `memory_context`.
+    An accepted entry carries evidence and a human's confirmation unless
+    `memory_store.status_flag` gives it a label: curation accepted it, or its
+    words are a document's. Those are excluded: `durable.md` is the file a
+    person reads and commits, so nothing reaches it that no person has looked
+    at. They remain accepted in the inbox and are still served by
+    `memory_context`.
     """
     return (
         entry.get("status") == "accepted"
         and entry.get("type") in PROMOTABLE_TYPES
-        and not memory_store.is_auto_accepted(entry.get("source"))
+        and not memory_store.status_flag(entry)
     )
 
 
