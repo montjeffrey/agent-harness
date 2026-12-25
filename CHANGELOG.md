@@ -261,6 +261,11 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
   as an ignored `.env` that the new base has too. The task then gets a separate
   worktree, and the note names the file. This holds for files in the folders of
   submodules as well.
+- A start that fails or is interrupted is undone: the checkout goes back to its
+  branch, and the new branch and worktree are removed. Where Git cannot do that,
+  for example because a hook changed a file, the error says what stays. A
+  submodule that the new base no longer has needs `git submodule update --init`
+  afterwards.
 - Curation compares an agent's note with the entries that are already decided,
   not only with other proposals. One that repeats an accepted entry is rejected
   as a duplicate. With `{"memory_acceptance": "auto"}`, one that repeats an entry

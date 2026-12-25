@@ -18,6 +18,7 @@ import functools
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import uuid
@@ -25,7 +26,7 @@ from collections.abc import Collection, Iterable
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Iterator, NamedTuple
+from typing import Iterator, NamedTuple, NoReturn
 
 from harness import console, local_commits, memory_claims, memory_store
 
@@ -173,9 +174,10 @@ def repository_for(directory: Path) -> Repository:
     """Resolve the Git repository and common Git directory for ``directory``."""
     root, common, head = _identity(Path(directory).expanduser().resolve())
     # ``symbolic-ref`` exits 1 on a detached HEAD, which is valid task input.
+    # Its ``--short`` name is not the branch's where a tag has the same name.
     try:
         branch_result = subprocess.run(
-            ["git", "-C", str(root), "symbolic-ref", "--quiet", "--short", "HEAD"],
+            ["git", "-C", str(root), "symbolic-ref", "--quiet", "HEAD"],
             # Same reason as `_git`: under the stdio MCP server an inherited
             # JSON-RPC stdin pipe makes git hang until the timeout. UTF-8 for
             # the same reason too: a non-ASCII branch name must not decode as
@@ -186,7 +188,8 @@ def repository_for(directory: Path) -> Repository:
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise WorkError(f"could not determine current branch: {exc}") from exc
-    current_branch = branch_result.stdout.strip() if branch_result.returncode == 0 else None
+    ref = branch_result.stdout.strip() if branch_result.returncode == 0 else None
+    current_branch = ref.removeprefix("refs/heads/") if ref is not None else None
     return Repository(root=root, common_git_dir=common, head=head, current_branch=current_branch)
 
 
@@ -562,13 +565,71 @@ def _files_in_the_way(folder: Path, changes: list[_Change], recurse: bool, refus
     return list(found)
 
 
+def _is_on(repo: Repository, branch: str) -> bool:
+    with contextlib.suppress(WorkError):
+        return _git(repo.root, "branch", "--show-current") == branch
+    return False
+
+
+def _remove_worktree(repo: Repository, worktree: Path) -> None:
+    """Remove a worktree that Git may not have completed, or whose files it is still writing."""
+    for _ in range(100):  # `worktree add` leaves the files to a second process, which outlives it
+        with contextlib.suppress(WorkError):  # forced twice, because it is locked until it is complete
+            _git(repo.root, "worktree", "remove", "--force", "--force", str(worktree))
+        if not worktree.exists():
+            break
+        shutil.rmtree(worktree, ignore_errors=True)  # Git refuses a folder that is not complete
+
+
+def _may_have_changes(repo: Repository) -> bool:
+    try:
+        return _working_tree_dirty(repo)
+    except WorkError:  # it cannot be looked at
+        return True
+
+
+def _undo(repo: Repository, branch: str, worktree: Path | None) -> list[str]:
+    """Remove the new ``worktree``, or take the checkout back from the new ``branch``, and remove that.
+
+    Both are unique to one start and have not been handed to an agent, so this
+    removes nothing else. Returns what stays.
+    """
+    if any(task.branch == branch for task in _load_tasks(repo)):  # interrupted after that: the task has started
+        return []
+    if worktree is not None:
+        _remove_worktree(repo, worktree)
+    elif _is_on(repo, branch):
+        with contextlib.suppress(WorkError):  # a hook can fail after this switch as well
+            _git(repo.root, "switch", "--no-overwrite-ignore", repo.current_branch)
+    with contextlib.suppress(WorkError):
+        _git(repo.root, "branch", "-D", branch)
+    stays = [f"{worktree} could not be removed"] if worktree is not None and worktree.exists() else []
+    if _is_on(repo, branch):
+        stays.append(f"the checkout is still on {branch}, which has no task, instead of {repo.current_branch}")
+    elif _commit_sha(repo.root, f"refs/heads/{branch}"):
+        stays.append(f"the branch {branch}, which has no task, could not be removed")
+    if worktree is None and _may_have_changes(repo):  # it had none before, but someone can have changed a file since
+        stays.append("it may have stopped half-way: `git status` shows changes in the checkout")
+    return stays
+
+
+def _abandon(repo: Repository, branch: str, worktree: Path | None, exc: BaseException) -> NoReturn:
+    """Undo the start that ``exc`` ended, and raise that again together with what stays."""
+    stays = _undo(repo, branch, worktree)
+    if stays and isinstance(exc, Exception):
+        raise WorkError("; ".join([str(exc), *stays])) from exc
+    for text in stays:  # of an interrupt
+        exc.add_note(text)
+    raise exc
+
+
 def _switch(repo: Repository, branch: str, sha: str) -> list[str]:
     """Create ``branch`` at ``sha`` and switch the checkout to it.
 
     Returns what forbids it, if anything; the checkout is then as it was. Git
     itself refuses, as a whole, a switch that would replace files it does not
     track, here the ignored ones too; only submodules need a look before.
-    A switch that fails for another reason, or is interrupted, leaves no branch.
+    A switch that fails for another reason is for the caller to undo.
     """
     changes = _changes(repo.root, repo.head, sha) if sha != repo.head else []
     in_the_way: list[str] = []
@@ -576,20 +637,18 @@ def _switch(repo: Repository, branch: str, sha: str) -> list[str]:
     if any(_GITLINK in (change.old_mode, change.new_mode) for change in changes):
         recurse = _git(repo.root, "config", "--type=bool", "--default=false", "--get", "submodule.recurse") == "true"
         in_the_way = _files_in_the_way(repo.root, changes, recurse)
-    if not in_the_way:
+    if in_the_way:
+        return in_the_way
+    try:
         _git(repo.root, "branch", branch, sha)  # `switch -c` would create it after it changed the files
-        try:
-            _git(repo.root, "switch", "--no-overwrite-ignore", branch)
-        except BaseException as exc:
-            if _git(repo.root, "branch", "--show-current") == branch:  # it was done, and a hook failed after it
-                with contextlib.suppress(WorkError):
-                    _git(repo.root, "switch", "--no-overwrite-ignore", repo.current_branch)
-            elif isinstance(exc, WorkError) and not _working_tree_dirty(repo):  # else it stopped half-way
-                in_the_way = _files_in_the_way(repo.root, changes, recurse, refused=True)
-            with contextlib.suppress(WorkError):
-                _git(repo.root, "branch", "-D", branch)
-            if not in_the_way:
-                raise
+        _git(repo.root, "switch", "--no-overwrite-ignore", branch)
+    except WorkError:
+        if not (_is_on(repo, branch) or _may_have_changes(repo)):  # Git refused
+            in_the_way = _files_in_the_way(repo.root, changes, recurse, refused=True)
+        if not in_the_way:
+            raise
+        with contextlib.suppress(WorkError):
+            _git(repo.root, "branch", "-D", branch)
     return in_the_way
 
 
@@ -649,69 +708,48 @@ def start_with_base(
             reason = "another session is active" if concurrent else "the primary checkout has uncommitted changes"
             raise WorkError(f"cannot use the primary checkout: {reason}; retry with --worktree auto or always")
 
-        worktree = repo.root
-        if not use_worktree:
-            if repo.current_branch is None:
-                raise WorkError("cannot switch the primary checkout from a detached HEAD; use --worktree always")
-            in_the_way = _switch(repo, branch, choice.sha)
-            if in_the_way:
-                first = in_the_way[0] if in_the_way[0].isprintable() else repr(in_the_way[0])
-                more = f" (and {len(in_the_way) - 1} more)" if len(in_the_way) > 1 else ""
-                reason = f"switching it could overwrite files that Git does not track: {first}{more}"
-                if worktree_mode == "never":
-                    raise WorkError(f"cannot use the primary checkout: {reason}; retry with --worktree auto or always")
-                use_worktree = True
-                added = f"used a separate worktree because {reason}"
-                choice = replace(choice, note=f"{choice.note}; {added}" if choice.note else added)
+        if not use_worktree and repo.current_branch is None:
+            raise WorkError("cannot switch the primary checkout from a detached HEAD; use --worktree always")
 
-        if use_worktree:
-            worktree = _worktree_path(repo, task_id)
-            worktree.parent.mkdir(parents=True, exist_ok=True)
-            # Always a SHA, never a remote ref: `-b <branch> origin/main`
-            # would make the task branch track origin/main.
-            try:
-                _git(repo.root, "worktree", "add", "-b", branch, str(worktree), choice.sha)
-            except BaseException:
-                # `worktree add -b` creates the branch before it populates the
-                # checkout, so a failure there (long path, disk, hook) leaves a
-                # branch no task record points at. The name is unique to this
-                # invocation, so removing it is safe.
-                with contextlib.suppress(WorkError):
-                    _git(repo.root, "worktree", "remove", "--force", str(worktree))
-                with contextlib.suppress(WorkError):
-                    _git(repo.root, "worktree", "prune")
-                with contextlib.suppress(WorkError):
-                    _git(repo.root, "branch", "-D", branch)
-                raise
-
-        task = Task(
-            id=task_id,
-            summary=summary.strip(),
-            agent=agent,
-            session_id=session_id.strip(),
-            paths=claimed_paths,
-            base_sha=choice.sha,
-            branch=branch,
-            worktree=str(worktree),
-            plan_path=str(state_dir(repo) / "plans" / f"{task_id}.md"),
-            status=ACTIVE,
-            created_at=stamp,
-        )
+        worktree: Path | None = None  # a separate one
         try:
+            if not use_worktree:
+                in_the_way = _switch(repo, branch, choice.sha)
+                if in_the_way:
+                    first = in_the_way[0] if in_the_way[0].isprintable() else repr(in_the_way[0])
+                    more = f" (and {len(in_the_way) - 1} more)" if len(in_the_way) > 1 else ""
+                    reason = f"switching it could overwrite files that Git does not track: {first}{more}"
+                    if worktree_mode == "never":
+                        raise WorkError(f"cannot use the primary checkout: {reason}; retry with --worktree auto or always")
+                    use_worktree = True
+                    added = f"used a separate worktree because {reason}"
+                    choice = replace(choice, note=f"{choice.note}; {added}" if choice.note else added)
+
+            if use_worktree:
+                worktree = _worktree_path(repo, task_id)
+                worktree.parent.mkdir(parents=True, exist_ok=True)
+                # Always a SHA, never a remote ref: `-b <branch> origin/main`
+                # would make the task branch track origin/main.
+                _git(repo.root, "worktree", "add", "-b", branch, str(worktree), choice.sha)
+
+            task = Task(
+                id=task_id,
+                summary=summary.strip(),
+                agent=agent,
+                session_id=session_id.strip(),
+                paths=claimed_paths,
+                base_sha=choice.sha,
+                branch=branch,
+                worktree=str(worktree or repo.root),
+                plan_path=str(state_dir(repo) / "plans" / f"{task_id}.md"),
+                status=ACTIVE,
+                created_at=stamp,
+            )
             _write_plan(task, choice.note)
             _save_tasks(repo, [*tasks, task])
-        except Exception:
-            # A failed local state write must not leave Git artifacts that
-            # look coordinated when no task record exists.  These targets
-            # were created by this invocation and have not been handed to an
-            # agent yet, so this narrowly scoped rollback is safe.
-            with contextlib.suppress(WorkError):
-                if use_worktree:
-                    _git(repo.root, "worktree", "remove", "--force", str(worktree))
-                else:
-                    _git(repo.root, "switch", "--no-overwrite-ignore", repo.current_branch)
-                _git(repo.root, "branch", "-D", branch)
-            raise
+        except BaseException as exc:
+            # Nothing in Git may look coordinated when no task record exists.
+            _abandon(repo, branch, worktree, exc)
     return task, choice
 
 
