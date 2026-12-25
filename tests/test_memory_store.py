@@ -635,16 +635,38 @@ def test_exclusion_is_idempotent_and_never_duplicates_the_line(tmp_path: Path) -
     assert before.count(memory_store.EXCLUDE_LINE) == 1
 
 
-@pytest.mark.parametrize("spelling", [".agent-harness/", ".agent-harness", "/.agent-harness/", "  .agent-harness/  "])
+@pytest.mark.parametrize(
+    "spelling", [".agent-harness/", ".agent-harness", "/.agent-harness/", ".agent-harness/  ", ".agent-harness/\r"]
+)
 def test_a_line_already_present_in_any_spelling_is_respected(tmp_path: Path, spelling: str) -> None:
     repo = _repo(tmp_path / "repo")
     exclude = repo / ".git" / "info" / "exclude"
-    exclude.write_text(f"build/\n{spelling}\n", encoding="utf-8")
+    exclude.write_bytes(f"build/\n{spelling}\n".encode())
 
     result = memory_store.ensure_git_exclude(repo)
 
     assert result.status == "present"
-    assert exclude.read_text(encoding="utf-8") == f"build/\n{spelling}\n"
+    assert exclude.read_bytes() == f"build/\n{spelling}\n".encode()
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        " .agent-harness/",
+        "\t.agent-harness/",
+        "\f.agent-harness/",
+        ".agent-harness/\t",
+        "//.agent-harness/",
+        ".agent-harness//",
+        "build/\r.agent-harness/",
+    ],
+)
+def test_a_line_that_git_does_not_apply_does_not_count_as_present(tmp_path: Path, spelling: str) -> None:
+    repo = _repo(tmp_path / "repo")
+    (repo / ".git" / "info" / "exclude").write_bytes(f"{spelling}\n".encode())
+
+    assert memory_store.init_project(repo, now=NOW).exclude.status == "added"
+    assert _git(repo, "status", "--porcelain", "--untracked-files=all") == ""
 
 
 def test_a_commented_out_line_does_not_count_as_present(tmp_path: Path) -> None:
