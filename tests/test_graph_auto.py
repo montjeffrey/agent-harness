@@ -8,6 +8,7 @@ detached worker and polls (sleeping) for its record.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -618,7 +619,7 @@ def test_worker_takes_over_a_stale_lock(tmp_path: Path) -> None:
     assert ran == [tmp_path]
     assert not _lock_path().exists()
     leftovers = [p.name for p in _sdir().iterdir() if p.name.startswith("refresh.lock")]
-    assert leftovers == []  # no guard file and no moved-aside copy stays behind
+    assert leftovers == []  # no guard file stays behind
 
 
 def _takeover_guard(_root: Path) -> Path:
@@ -653,46 +654,32 @@ def test_a_lock_that_turns_live_during_takeover_is_never_removed(
     assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW) == 0
     assert ran == []
     assert json.loads(lock.read_text(encoding="utf-8"))["head"] == "rival"
-    assert not _takeover_guard(tmp_path).exists()
 
 
 def test_a_second_worker_does_not_take_over_while_another_is_taking_over(tmp_path: Path) -> None:
+    """However long the first one has been at it: the guard has no age."""
     _repo(tmp_path)
     lock = _write_lock(tmp_path, started_at=NOW - graph_auto.LOCK_STALE_SECONDS - 1)
     guard = _takeover_guard(tmp_path)
-    guard.write_text("", encoding="utf-8")  # another worker is mid-takeover right now
     ran: list[Path] = []
-    assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW) == 0
-    assert ran == []
-    assert lock.exists() and guard.exists()  # neither file is ours to touch
-
-
-def test_an_abandoned_takeover_guard_is_cleared_and_the_next_worker_proceeds(tmp_path: Path) -> None:
-    _repo(tmp_path)
-    _write_lock(tmp_path, started_at=NOW - graph_auto.LOCK_STALE_SECONDS - 1)
-    guard = _takeover_guard(tmp_path)
-    guard.write_text("", encoding="utf-8")
-    long_ago = time.time() - 3600  # its worker died holding it
-    os.utime(guard, (long_ago, long_ago))
-    ran: list[Path] = []
-    assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW) == 0
-    assert ran == [] and not guard.exists()  # this attempt only clears it
+    with memory_store.held_file(guard) as held:
+        assert held
+        long_ago = time.time() - 3600
+        os.utime(guard, (long_ago, long_ago))
+        assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW) == 0
+        assert ran == [] and lock.exists()
     assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW) == 0
     assert ran == [tmp_path]
 
 
-def test_a_takeover_guard_dated_in_the_future_does_not_block_forever(tmp_path: Path) -> None:
-    """A clock set back, or a restored folder, can leave a guard whose file
-    time is ahead of now. It is abandoned too, never 'just created'."""
+@pytest.mark.parametrize("age", [31, 3600, -3600])
+def test_a_guard_file_left_behind_never_blocks(tmp_path: Path, age: int) -> None:
     _repo(tmp_path)
     _write_lock(tmp_path, started_at=NOW - graph_auto.LOCK_STALE_SECONDS - 1)
     guard = _takeover_guard(tmp_path)
     guard.write_text("", encoding="utf-8")
-    ahead = time.time() + 3600
-    os.utime(guard, (ahead, ahead))
+    os.utime(guard, (time.time() - age, time.time() - age))
     ran: list[Path] = []
-    assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW) == 0
-    assert ran == [] and not guard.exists()  # this attempt only clears it
     assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW) == 0
     assert ran == [tmp_path]
 
@@ -705,29 +692,82 @@ def test_takeover_loses_when_a_rival_creates_the_lock_first(
     _repo(tmp_path)
     lock = _write_lock(tmp_path, started_at=NOW - graph_auto.LOCK_STALE_SECONDS - 1)
     real_open = os.open
-    lock_opens: list[int] = []
 
-    def rival_wins_the_second_create(path: object, flags: int, *args: object) -> int:
-        if Path(str(path)) == lock:
-            lock_opens.append(flags)
-            if len(lock_opens) == 2:
-                _write_lock(tmp_path, started_at=NOW - 1, pid=999, head="rival")
+    def rival_creates_it_first(path: object, flags: int, *args: object) -> int:
+        if Path(str(path)) == lock and not lock.exists():
+            _write_lock(tmp_path, started_at=NOW - 1, pid=999, head="rival")
         return real_open(path, flags, *args)
 
-    monkeypatch.setattr(graph_auto.os, "open", rival_wins_the_second_create)
+    monkeypatch.setattr(graph_auto.os, "open", rival_creates_it_first)
     ran: list[Path] = []
     assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW) == 0
     assert ran == []
     assert json.loads(lock.read_text(encoding="utf-8"))["head"] == "rival"
-    assert not _takeover_guard(tmp_path).exists()
 
 
-def test_worker_never_deletes_a_lock_that_is_no_longer_its_own(tmp_path: Path) -> None:
+def test_a_takeover_never_removes_a_lock_that_a_rival_made_meanwhile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lock is released before this worker has the guard, so there is none left to
+    remove. A rival that needs no guard to create one may do so at any moment."""
+    lock = _write_lock(tmp_path, started_at=NOW - graph_auto.LOCK_STALE_SECONDS - 1)
+    guard, unlink = graph_auto._takeover_guard, Path.unlink
+    took: list[bool] = []
+
+    def released_first(path: Path) -> contextlib.AbstractContextManager[bool]:
+        unlink(path)
+        return guard(path)
+
+    def rival_creates_one_first(path: Path, missing_ok: bool = False) -> None:
+        if path == lock:
+            took.append(graph_auto._create_lock(path, "rival", NOW, tmp_path))
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(graph_auto, "_takeover_guard", released_first)
+    monkeypatch.setattr(Path, "unlink", rival_creates_one_first)
+    took.append(graph_auto._acquire_lock(lock, "k", NOW, tmp_path))
+    assert took.count(True) == 1
+
+
+def test_a_takeover_cannot_land_while_the_lock_is_being_released(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It would land between the reading and the deleting, and its lock be the one deleted."""
+    lock = _lock_path()
+    lock.parent.mkdir(parents=True)
+    began = NOW - graph_auto.LOCK_HARD_CAP_SECONDS - 1
+    assert graph_auto._create_lock(lock, "k", began, tmp_path)
+    read = graph_auto._read_json
+    took: list[bool] = []
+
+    def rival_after_the_reading(path: Path) -> dict | None:
+        found = read(path)
+        monkeypatch.setattr(graph_auto, "_read_json", read)
+        took.append(graph_auto._acquire_lock(lock, "rival", NOW, tmp_path))
+        return found
+
+    monkeypatch.setattr(graph_auto, "_read_json", rival_after_the_reading)
+    graph_auto._release_lock(lock, began)
+    assert took == [False] and not lock.exists()
+
+
+def test_a_lock_is_left_while_another_worker_may_be_taking_it_over(tmp_path: Path) -> None:
+    lock = _lock_path()
+    lock.parent.mkdir(parents=True)
+    assert graph_auto._create_lock(lock, "k", NOW, tmp_path)
+    with graph_auto._takeover_guard(lock) as held:
+        assert held
+        graph_auto._release_lock(lock, NOW)
+    assert lock.exists()
+
+
+@pytest.mark.parametrize("same_pid", [False, True])
+def test_worker_never_deletes_a_lock_that_is_no_longer_its_own(tmp_path: Path, same_pid: bool) -> None:
     _repo(tmp_path)
     lock = _lock_path()
 
     def runner(root: Path) -> None:
-        _write_lock(root, started_at=NOW + 5, pid=999, head="rival")
+        _write_lock(root, started_at=NOW + 5, pid=os.getpid() if same_pid else 999, head="rival")
 
     assert graph_auto.run_worker(tmp_path, runner=runner, now=NOW) == 0
     assert json.loads(lock.read_text(encoding="utf-8"))["head"] == "rival"
@@ -1470,29 +1510,59 @@ def test_a_worker_that_cannot_handle_the_lock_backs_off_and_records_nothing(
 # --- a takeover guard another worker just created is not deleted --------------------------
 
 
+def test_a_guard_another_worker_just_created_is_left_alone(tmp_path: Path) -> None:
+    """A worker from before system locks holds the guard by its file existing."""
+    _repo(tmp_path)
+    lock = _write_lock(tmp_path, started_at=NOW - graph_auto.LOCK_STALE_SECONDS - 1)
+    guard = _takeover_guard(tmp_path)
+    guard.write_text("", encoding="utf-8")
+    ran: list[Path] = []
+    assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW) == 0
+    assert ran == [] and lock.exists() and guard.exists()
+
+
 def test_a_guard_replaced_after_the_staleness_check_is_not_deleted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _repo(tmp_path)
     _write_lock(tmp_path, started_at=NOW - graph_auto.LOCK_STALE_SECONDS - 1)
     guard = _takeover_guard(tmp_path)
     guard.write_text("", encoding="utf-8")
     long_ago = time.time() - 3600
     os.utime(guard, (long_ago, long_ago))
-    real_stat = graph_auto._file_stat
-    calls: list[int] = []
+    in_use = graph_auto._guard_in_use
+    answers: list[bool] = []
 
-    def swapped_in_between(path: Path) -> os.stat_result | None:
-        calls.append(1)
-        result = real_stat(path)
-        if len(calls) == 1:  # the first look says abandoned; a rival then replaces the guard
+    def swapped_in_between(path: Path) -> bool:
+        answers.append(in_use(path))
+        if len(answers) == 1:  # the first look says left behind; a rival then replaces the guard
             path.unlink()
             path.write_text("", encoding="utf-8")
-        return result
+        return answers[-1]
 
-    monkeypatch.setattr(graph_auto, "_file_stat", swapped_in_between)
+    monkeypatch.setattr(graph_auto, "_guard_in_use", swapped_in_between)
     ran: list[Path] = []
-    assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW, key="k") == 0
-    assert ran == [] and guard.exists()  # the rival's fresh guard survives
+    assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW) == 0
+    assert answers[0] is False and ran == [] and guard.exists()  # the rival's guard survives
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the call for system locks is another one there")
+@pytest.mark.parametrize("name", ["ENOLCK", "ENOSYS", "EOPNOTSUPP"])
+def test_a_stale_lock_is_replaced_on_a_drive_without_system_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    import errno
+    import fcntl
+
+    def unsupported(*_args: object) -> None:
+        raise OSError(getattr(errno, name), "no locks here")
+
+    monkeypatch.setattr(fcntl, "flock", unsupported)
+    _repo(tmp_path)
+    _write_lock(tmp_path, started_at=NOW - graph_auto.LOCK_STALE_SECONDS - 1)
+    ran: list[Path] = []
+    assert graph_auto.run_worker(tmp_path, runner=ran.append, now=NOW) == 0
+    assert ran == [tmp_path] and not _lock_path().exists()
 
 
 # --- a refresh that changed nothing is reported once per commit ---------------------------
