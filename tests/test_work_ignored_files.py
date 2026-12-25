@@ -15,6 +15,7 @@ from harness import mcp_server, memory_store, work
 
 NOW = datetime(2026, 8, 24, 12, 0, tzinfo=timezone.utc)
 IN_THE_WAY = "switching it could overwrite files that Git does not track"
+HALF_WAY = "it may have stopped half-way: `git status` shows changes in the checkout"
 
 
 def _run(repo: Path, *args: str) -> str:
@@ -244,11 +245,18 @@ def test_nothing_in_the_way_switches_the_checkout(repo: Path) -> None:
     assert (repo / "src" / "run.log").read_text(encoding="utf-8") == "mine\n"
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="needs an executable hook")
-def test_a_hook_that_fails_after_the_switch_ends_the_start(repo: Path) -> None:
-    _ahead(repo, "new.py")
-    hook = _write(repo, ".git/hooks/post-checkout", "#!/bin/sh\nprintf '\\tnot a path\\n' >&2\nexit 1\n")
+def _failing_hook(root: Path, line: str) -> None:
+    hook = _write(root, ".git/hooks/post-checkout", f"#!/bin/sh\n{line}\nexit 1\n")
     hook.chmod(0o755)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs an executable hook")
+@pytest.mark.parametrize("tag", [None, "main"])
+def test_a_hook_that_fails_after_the_switch_ends_the_start(repo: Path, tag: str | None) -> None:
+    _ahead(repo, "new.py")
+    _failing_hook(repo, "printf '\\tnot a path\\n' >&2")
+    if tag:
+        _run(repo, "tag", tag)  # of the same name as the branch
     before = _state(repo)
 
     with pytest.raises(work.WorkError, match="git switch"):
@@ -257,6 +265,20 @@ def test_a_hook_that_fails_after_the_switch_ends_the_start(repo: Path) -> None:
     assert _state(repo) == before
     assert not (repo / "new.py").exists()
     assert len(_run(repo, "worktree", "list").splitlines()) == 1
+    assert work.list_tasks(repo) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs an executable hook")
+def test_a_checkout_that_a_hook_changed_is_named_and_left_as_it_is(repo: Path) -> None:
+    _ahead(repo, "app.lock")
+    _failing_hook(repo, "echo changed >> app.lock")
+
+    with pytest.raises(work.WorkError, match="git switch") as caught:
+        _start(repo)
+
+    branch = _run(repo, "branch", "--show-current")
+    assert f"the checkout is still on {branch}, which has no task, instead of main" in str(caught.value)
+    assert (repo / "app.lock").read_text(encoding="utf-8").endswith("changed\n")
     assert work.list_tasks(repo) == []
 
 
@@ -283,9 +305,39 @@ def test_a_switch_that_stops_half_way_is_reported_in_the_words_of_git(repo: Path
     with pytest.raises(work.WorkError, match="git switch.*filter") as caught:
         _start(repo)
 
+    assert str(caught.value).endswith(f"; {HALF_WAY}")
     assert IN_THE_WAY not in str(caught.value)
     assert _state(repo) == before
     assert work.list_tasks(repo) == []
+
+
+@pytest.mark.parametrize("worktree_mode", ["never", "always"])
+@pytest.mark.parametrize("problem", [OSError("disk full"), KeyboardInterrupt()], ids=["error", "interrupt"])
+def test_a_start_that_cannot_be_recorded_is_undone(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, problem: BaseException, worktree_mode: str,
+) -> None:
+    _ahead(repo, "new.py")
+    _run(repo, "tag", "main")  # of the same name as the branch
+    if worktree_mode == "always":  # this is then no part of the start
+        _write(repo, "draft.txt", "mine\n")
+    before = _state(repo)
+
+    def stop(*_args: object) -> None:
+        raise problem
+
+    monkeypatch.setattr(work, "_save_tasks", stop)
+
+    with pytest.raises(type(problem)):
+        _start(repo, worktree_mode=worktree_mode)
+
+    assert _state(repo) == before
+    assert len(_run(repo, "worktree", "list").splitlines()) == 1
+
+
+def test_a_tag_does_not_change_the_name_of_the_branch(repo: Path) -> None:
+    _run(repo, "tag", "main")
+
+    assert work.repository_for(repo).current_branch == "main"
 
 
 def test_undoing_a_failed_start_keeps_an_ignored_file(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -302,18 +354,23 @@ def test_undoing_a_failed_start_keeps_an_ignored_file(repo: Path, monkeypatch: p
 
     monkeypatch.setattr(work, "_save_tasks", full_disk)
 
-    with pytest.raises(OSError, match="disk full"):
+    with pytest.raises(work.WorkError, match="^disk full; the checkout is still on codex/"):
         _start(repo, base=tip)
 
     assert (repo / "old.cfg").read_text(encoding="utf-8") == "mine\n"
 
 
 @pytest.mark.parametrize("done", [False, True])
-@pytest.mark.parametrize(("command", "worktree_mode"), [("switch", "never"), ("worktree", "always")])
+@pytest.mark.parametrize(
+    ("command", "worktree_mode"), [("branch", "never"), ("switch", "never"), ("worktree", "always")],
+)
 def test_an_interrupted_start_leaves_no_branch(
     repo: Path, monkeypatch: pytest.MonkeyPatch, command: str, worktree_mode: str, done: bool,
 ) -> None:
     _ahead(repo, "new.py")
+    if not done:  # a file in the way is then no reason to go on
+        _ignore(repo, "new.py")
+        _write(repo, "new.py", "mine\n")
     before = _state(repo)
     git = work._git
 
@@ -333,6 +390,216 @@ def test_an_interrupted_start_leaves_no_branch(
     assert _state(repo) == before
     assert len(_run(repo, "worktree", "list").splitlines()) == 1
     assert work.list_tasks(repo) == []
+
+
+def test_an_interrupt_in_the_middle_of_a_switch_names_what_stays(
+    repo: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _ahead(repo, "new.py")
+    before = _state(repo)
+    git = work._git
+
+    def interrupted(folder: Path, *args: str, **kwargs: str) -> str:
+        if args[0] != "switch":
+            return git(folder, *args, **kwargs)
+        _write(repo, "new.py", "half of")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(work, "_git", interrupted)
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        _start(repo)
+
+    assert caught.value.__notes__ == [HALF_WAY]
+    assert _state(repo) == before
+
+
+def test_an_interrupt_after_git_refused_the_switch_ends_the_start(
+    repo: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _ahead(repo, "app.lock")
+    _ignore(repo, "app.lock")
+    _write(repo, "app.lock", "mine\n")
+    before = _state(repo)
+    git, stopped = work._git, []
+
+    def interrupted(folder: Path, *args: str, **kwargs: str) -> str:
+        if args[:2] == ("branch", "-D") and not stopped:
+            stopped.append(args)
+            raise KeyboardInterrupt
+        return git(folder, *args, **kwargs)
+
+    monkeypatch.setattr(work, "_git", interrupted)
+
+    with pytest.raises(KeyboardInterrupt):
+        _start(repo)
+
+    assert _state(repo) == before
+    assert len(_run(repo, "worktree", "list").splitlines()) == 1
+
+
+@pytest.mark.parametrize("worktree_mode", ["always", "never"])
+def test_an_interrupt_before_the_record_is_written_is_undone(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, worktree_mode: str,
+) -> None:
+    _ahead(repo, "new.py")
+    before = _state(repo)
+
+    def stop(**_fields: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(work, "Task", stop)
+
+    with pytest.raises(KeyboardInterrupt):
+        _start(repo, worktree_mode=worktree_mode)
+
+    assert _state(repo) == before
+    assert len(_run(repo, "worktree", "list").splitlines()) == 1
+
+
+@pytest.mark.parametrize("worktree_mode", ["always", "never"])
+def test_an_interrupt_after_the_record_is_written_leaves_the_task(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, worktree_mode: str,
+) -> None:
+    _ahead(repo, "new.py")
+    save = work._save_tasks
+
+    def saved(*args: object) -> None:
+        save(*args)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(work, "_save_tasks", saved)
+
+    with pytest.raises(KeyboardInterrupt):
+        _start(repo, worktree_mode=worktree_mode)
+
+    [task] = work.list_tasks(repo)
+    assert _run(Path(task.worktree), "branch", "--show-current") == task.branch
+    assert (Path(task.worktree) / "new.py").exists()
+
+
+def test_a_checkout_that_cannot_be_looked_at_may_have_changes(
+    repo: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _ahead(repo, "new.py")
+    git = work._git
+
+    def full_disk(folder: Path, *args: str, **kwargs: str) -> str:
+        if args[0] == "switch":
+            monkeypatch.setattr(work, "_working_tree_dirty", lambda _repo: git(folder, "no-such-command"))
+            raise work.WorkError("no space left")
+        return git(folder, *args, **kwargs)
+
+    monkeypatch.setattr(work, "_git", full_disk)
+
+    with pytest.raises(work.WorkError) as caught:
+        _start(repo)
+
+    assert str(caught.value) == f"no space left; {HALF_WAY}"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="there a filter keeps its folder until it ends")
+def test_a_worktree_that_git_had_no_time_to_finish_is_removed(
+    repo: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _ahead(repo, "a.txt", "z.slow")
+    _write(repo, ".git/info/attributes", "*.slow filter=x\n")
+    _run(repo, "config", "filter.x.smudge", "sleep 4; cat")
+    before = _state(repo)
+    run = subprocess.run
+
+    def hurried(command: list[str], **options: object) -> subprocess.CompletedProcess:
+        return run(command, **{**options, "timeout": 1.5} if "add" in command else options)
+
+    monkeypatch.setattr(work.subprocess, "run", hurried)
+
+    with pytest.raises(work.WorkError, match="timed out after 1.5 seconds$"):
+        _start(repo, worktree_mode="always")
+
+    assert _state(repo) == before
+    assert len(_run(repo, "worktree", "list").splitlines()) == 1
+    assert [*(work.state_dir(work.repository_for(repo)) / "worktrees").iterdir()] == []
+
+
+def test_a_worktree_that_git_removes_only_in_part_is_removed(
+    repo: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    before = _state(repo)
+    git, cut_off = work._git, []
+
+    def limited(folder: Path, *args: str, **kwargs: str) -> str:
+        if args[:2] == ("worktree", "remove") and not cut_off:
+            cut_off.append(folder)
+            (Path(args[-1]) / ".git").unlink()
+            raise work.WorkError("timed out")
+        return git(folder, *args, **kwargs)
+
+    def full_disk(*_args: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(work, "_git", limited)
+    monkeypatch.setattr(work, "_save_tasks", full_disk)
+
+    with pytest.raises(OSError, match="^disk full$"):
+        _start(repo, worktree_mode="always")
+
+    assert cut_off
+    assert _state(repo) == before
+    assert len(_run(repo, "worktree", "list").splitlines()) == 1
+    assert [*(work.state_dir(work.repository_for(repo)) / "worktrees").iterdir()] == []
+
+
+@pytest.mark.parametrize("problem", [OSError("disk full"), KeyboardInterrupt()], ids=["error", "interrupt"])
+def test_what_cannot_be_removed_of_a_worktree_is_named(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, problem: BaseException,
+) -> None:
+    git = work._git
+
+    def stuck(folder: Path, *args: str, **kwargs: str) -> str:
+        if args[:2] in (("worktree", "remove"), ("branch", "-D")):
+            raise work.WorkError("no")
+        return git(folder, *args, **kwargs)
+
+    def stop(*_args: object) -> None:
+        raise problem
+
+    monkeypatch.setattr(work, "_git", stuck)
+    monkeypatch.setattr(work.shutil, "rmtree", lambda *_args, **_options: None)
+    monkeypatch.setattr(work, "_save_tasks", stop)
+
+    with pytest.raises((work.WorkError, KeyboardInterrupt)) as caught:
+        _start(repo, worktree_mode="always")
+
+    [folder] = (work.state_dir(work.repository_for(repo)) / "worktrees").iterdir()
+    branch = _run(folder, "branch", "--show-current")
+    stays = [f"{folder} could not be removed", f"the branch {branch}, which has no task, could not be removed"]
+    if isinstance(problem, OSError):
+        assert str(caught.value) == "; ".join(["disk full", *stays])
+    else:
+        assert caught.value.__notes__ == stays
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs an executable hook")
+@pytest.mark.parametrize("changed", ["app.lock", "made-by-the-hook"])
+def test_a_checkout_that_a_hook_changed_is_named_when_the_record_fails(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, changed: str,
+) -> None:
+    _ahead(repo, "app.lock")
+    hook = _write(repo, ".git/hooks/post-checkout", f"#!/bin/sh\necho changed >> {changed}\n")
+    hook.chmod(0o755)
+
+    def full_disk(*_args: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(work, "_save_tasks", full_disk)
+
+    with pytest.raises(work.WorkError) as caught:
+        _start(repo)
+
+    branch = _run(repo, "branch", "--show-current")
+    still = "" if branch == "main" else f"the checkout is still on {branch}, which has no task, instead of main; "
+    assert bool(still) == (changed == "app.lock")  # Git goes back unless that would lose a change
+    assert str(caught.value) == f"disk full; {still}{HALF_WAY}"
 
 
 # --- submodules -------------------------------------------------------------
