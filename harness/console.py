@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import codecs
 import json
+import os
 import sys
 
 _REPLACE = "agent-harness-replacement"
@@ -33,15 +34,16 @@ def utf8_output() -> None:
     """Make stdout and stderr write UTF-8, a lone surrogate as a replacement character.
 
     Where Python writes the bytes of a path that is not valid text back as they
-    were (its default under the C locale), it still does. A stream that cannot
-    be reconfigured (None, closed, detached, a plain `io.StringIO`) is left as
-    it is.
+    were (its default under the C locale), it still does. On Windows that
+    handler is the default of every pipe, but a path there is not made of bytes.
+    A stream that cannot be reconfigured (None, closed, detached, a plain
+    `io.StringIO`) is left as it is.
     """
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is None:
             continue
-        kept = getattr(stream, "errors", None) in ("surrogateescape", _KEEP_BYTES)
+        kept = os.name != "nt" and getattr(stream, "errors", None) in ("surrogateescape", _KEEP_BYTES)
         try:
             reconfigure(encoding="utf-8", errors=_KEEP_BYTES if kept else _REPLACE)
         except (ValueError, OSError):
