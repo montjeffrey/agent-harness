@@ -24,7 +24,7 @@ import stat
 import subprocess
 import sys
 import uuid
-from collections.abc import Collection, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -474,8 +474,8 @@ def _changes(folder: Path, old: str, new: str) -> list[_Change]:
     return [_Change(*meta.lstrip(":").split()[:2], path) for meta, path in zip(fields[::2], fields[1::2])]
 
 
-def _holds_more(folder: Path, leaving: set[Path]) -> bool:
-    """Whether a folder holds a file or link that is not ``leaving``, or a folder that cannot be read."""
+def _holds_more(folder: Path, leaves: Callable[[str], bool]) -> bool:
+    """Whether a folder holds a file or link that does not leave, or a folder that cannot be read."""
     folders = [os.fspath(folder)]
     try:
         while folders:
@@ -483,7 +483,7 @@ def _holds_more(folder: Path, leaving: set[Path]) -> bool:
                 for entry in entries:
                     if entry.is_dir(follow_symlinks=False):
                         folders.append(entry.path)
-                    elif Path(entry.path) not in leaving:
+                    elif not leaves(entry.path):
                         return True
     except OSError:
         return True
@@ -499,19 +499,32 @@ def _files_in_the_way(root: Path, changes: list[_Change], recurse: bool) -> list
     A folder in the place of a file goes with all that is in it, a repository
     or submodule too. Under ``submodule.recurse`` Git also changes the files of
     a submodule that differs, and resets those inside it without looking for
-    changes: such a submodule always counts.
+    changes: such a submodule always counts. So does a file that Git was told not
+    to look at, because it cannot say whether that changed.
     """
 
     def on_disk(name: str) -> Path:
         """The path of a name from Git, which is UTF-8, as Python writes it in this locale."""
         return root / name.encode("utf-8", "surrogateescape").decode(sys.getfilesystemencoding(), "surrogateescape")
 
-    leaving = {on_disk(change.path) for change in changes if change.new_mode == _ABSENT and change.old_mode != _GITLINK}
+    flags = (line.partition(" ") for line in _listed(root, "ls-files", "-z", "-v")) if changes else ()
+    unseen = {path for tag, _, path in flags if tag == "S" or tag.islower()}
+    leaving = {
+        on_disk(change.path)
+        for change in changes
+        if change.new_mode == _ABSENT and change.old_mode != _GITLINK and change.path not in unseen
+    }
     tracked = set()
     for path in leaving:
         with contextlib.suppress(OSError):
             info = path.lstat()
             tracked.add((info.st_dev, info.st_ino))
+
+    def leaves(path: str) -> bool:
+        if Path(path) in leaving:
+            return True
+        info = os.lstat(path)  # the disk can spell the name in another way
+        return bool(info.st_ino) and (info.st_dev, info.st_ino) in tracked
 
     @functools.cache
     def standing(at: str) -> str:
@@ -529,17 +542,31 @@ def _files_in_the_way(root: Path, changes: list[_Change], recurse: bool) -> list
     for change in changes:
         if recurse and _GITLINK in (change.old_mode, change.new_mode):
             found[change.path] = None
-        if change.old_mode not in (_ABSENT, _GITLINK) or change.new_mode == _ABSENT:
+        added = change.old_mode in (_ABSENT, _GITLINK) and change.new_mode != _ABSENT
+        if not added and change.path not in unseen:
             continue
         for at in itertools.accumulate(change.path.split("/"), "{}/{}".format):
             if standing(at) != "folder":
                 break
         else:  # Git leaves the folder where a submodule goes as it is
-            if change.new_mode == _GITLINK or not _holds_more(on_disk(at), leaving):
+            if change.new_mode == _GITLINK or not _holds_more(on_disk(at), leaves):
                 continue
         if standing(at):
             found[at] = None
     return list(found)
+
+
+def _replaced(repo: Repository, changes: list[_Change]) -> list[str]:
+    """Where a switch that makes these changes could replace something that is in no commit."""
+    recurse = any(_GITLINK in (change.old_mode, change.new_mode) for change in changes) and (
+        _git(repo.root, "config", "--type=bool", "--default=false", "--get", "submodule.recurse") == "true"
+    )
+    return _files_in_the_way(repo.root, changes, recurse)
+
+
+def _in_short(paths: list[str]) -> str:
+    first = paths[0] if paths[0].isprintable() else repr(paths[0])
+    return first + (f" (and {len(paths) - 1} more)" if len(paths) > 1 else "")
 
 
 def _is_on(repo: Repository, branch: str) -> bool:
@@ -573,6 +600,13 @@ def _may_have_changes(repo: Repository) -> bool:
         return True
 
 
+def _left_behind(repo: Repository, added: set[str]) -> list[str]:
+    """The files of the new commit that are still there, also those that the checkout ignores."""
+    with contextlib.suppress(WorkError):
+        return [path for path in _listed(repo.root, "ls-files", "-z", "--others") if path in added]
+    return []
+
+
 # No submodule changes in a switch. Without the second option Git empties one that a sparse checkout leaves out.
 _KEEPING = ("--no-overwrite-ignore", "--no-recurse-submodules")
 
@@ -586,22 +620,33 @@ def _undo(repo: Repository, branch: str, worktree: Path | None) -> list[str]:
     if any(task.branch == branch for task in _load_tasks(repo)):  # interrupted after that: the task has started
         return []
     hook_left = False
+    in_the_way: list[str] = []
+    added: set[str] = set()  # nothing stood there before the switch
     if worktree is not None:
         _remove_worktree(repo, worktree)
-    elif _is_on(repo, branch):
-        try:
-            _git(repo.root, "switch", *_KEEPING, repo.current_branch)
-        except WorkError as exc:  # a hook can fail after this switch as well
-            hook_left = _was_stopped(exc)
+    elif tip := _commit_sha(repo.root, f"refs/heads/{branch}"):
+        with contextlib.suppress(WorkError):
+            added = {change.path for change in _changes(repo.root, repo.head, tip) if change.old_mode == _ABSENT}
+        if _is_on(repo, branch):
+            try:
+                in_the_way = _replaced(repo, _changes(repo.root, tip, repo.head))  # a hook can have made files
+                if not in_the_way:
+                    _git(repo.root, "switch", *_KEEPING, repo.current_branch)
+            except WorkError as exc:  # a hook can fail after this switch as well
+                hook_left = _was_stopped(exc)
     with contextlib.suppress(WorkError):
         _git(repo.root, "branch", "-D", branch)
     stays = [f"{worktree} could not be removed"] if worktree is not None and worktree.exists() else []
     if _is_on(repo, branch):
         stays.append(f"the checkout is still on {branch}, which has no task, instead of {repo.current_branch}")
+        if in_the_way:
+            stays.append(f"going back could overwrite files that Git does not track: {_in_short(in_the_way)}")
     elif _commit_sha(repo.root, f"refs/heads/{branch}"):
         stays.append(f"the branch {branch}, which has no task, could not be removed")
     if worktree is None and _may_have_changes(repo):  # it had none before, but someone can have changed a file since
         stays.append("it may have stopped half-way: `git status` shows changes in the checkout")
+    elif added and not _is_on(repo, branch) and (left := _left_behind(repo, added)):
+        stays.append(f"it may have stopped half-way: this was not in the checkout before: {_in_short(left)}")
     return [*stays, _HOOK_LEFT] if hook_left else stays
 
 
@@ -640,10 +685,7 @@ def _switch(repo: Repository, branch: str, sha: str) -> list[str]:
     is asked first. A switch that fails is for the caller to undo.
     """
     changes = _changes(repo.root, repo.head, sha) if sha != repo.head else []
-    recurse = any(_GITLINK in (change.old_mode, change.new_mode) for change in changes) and (
-        _git(repo.root, "config", "--type=bool", "--default=false", "--get", "submodule.recurse") == "true"
-    )
-    in_the_way = _files_in_the_way(repo.root, changes, recurse)
+    in_the_way = _replaced(repo, changes)
     if not in_the_way:
         _git(repo.root, "branch", branch, sha)  # `switch -c` would create it after it changed the files
         _git(repo.root, "switch", *_KEEPING, branch)
@@ -714,9 +756,7 @@ def start_with_base(
             if not use_worktree:
                 in_the_way = _switch(repo, branch, choice.sha)
                 if in_the_way:
-                    first = in_the_way[0] if in_the_way[0].isprintable() else repr(in_the_way[0])
-                    more = f" (and {len(in_the_way) - 1} more)" if len(in_the_way) > 1 else ""
-                    reason = f"switching it could overwrite files that Git does not track: {first}{more}"
+                    reason = f"switching it could overwrite files that Git does not track: {_in_short(in_the_way)}"
                     if worktree_mode == "never":
                         raise WorkError(f"cannot use the primary checkout: {reason}; retry with --worktree auto or always")
                     use_worktree = True

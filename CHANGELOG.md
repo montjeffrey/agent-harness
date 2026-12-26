@@ -262,11 +262,10 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
   worktree, and the note names the file. This holds for files in the folders of
   submodules as well. With `submodule.recurse`, a task whose base changes a
   submodule always gets one.
-- A start that fails or is interrupted is undone: the checkout goes back to its
-  branch, and the new branch and worktree are removed. Where Git cannot do that,
-  for example because a hook changed a file, the error says what stays. A
-  submodule that the new base no longer has needs `git submodule update --init`
-  afterwards.
+- A start that fails or is interrupted with Ctrl-C is undone: the checkout goes
+  back to its branch, and the new branch and worktree are removed. Where that is
+  not possible or could overwrite a file, for example one that a hook made, the
+  error says what stays.
 - Curation compares an agent's note with the entries that are already decided,
   not only with other proposals. One that repeats an accepted entry is rejected
   as a duplicate. With `{"memory_acceptance": "auto"}`, one that repeats an entry

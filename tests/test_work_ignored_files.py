@@ -367,6 +367,89 @@ def test_a_hook_that_fails_after_the_switch_ends_the_start(repo: Path, tag: str 
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs an executable hook")
+@pytest.mark.parametrize("failure", ["hook", "record"])
+def test_undoing_a_start_keeps_what_a_hook_made(repo: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    before = _commit(repo, "a file", "part")
+    _run(repo, "rm", "-q", "part")
+    tip = _commit(repo, "a folder", "part/env")
+    _run(repo, "reset", "-q", "--hard", before)
+    _failing_hook(repo, "[ -d part ] || exit 0\ngit init -q part/own")
+    if failure == "record":
+        _write(repo, ".git/hooks/post-checkout", "#!/bin/sh\n[ -d part ] || exit 0\ngit init -q part/own\n")
+
+        def full_disk(*_args: object) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(work, "_save_tasks", full_disk)
+    _ignore(repo, "own")
+
+    with pytest.raises(work.WorkError) as caught:
+        _start(repo, base=tip)
+
+    branch = _run(repo, "branch", "--show-current")
+    assert (repo / "part" / "own" / ".git" / "HEAD").is_file() and branch != "main"
+    assert str(caught.value).endswith(
+        f"; the checkout is still on {branch}, which has no task, instead of main"
+        "; going back could overwrite files that Git does not track: part"
+    )
+
+
+def test_an_ignored_file_that_a_stopped_switch_wrote_is_named(repo: Path) -> None:
+    _ahead(repo, ".env", "z.bin")
+    _ignore(repo, ".env")
+    _write(repo, ".git/info/attributes", "z.bin filter=broken\n")
+    _run(repo, "config", "filter.broken.smudge", "exit 1")
+    _run(repo, "config", "filter.broken.required", "true")
+    before = _state(repo)
+
+    with pytest.raises(work.WorkError) as caught:
+        _start(repo)
+
+    assert _state(repo) == before
+    assert (repo / ".env").exists()  # Git wrote it before it stopped
+    assert str(caught.value).endswith("; it may have stopped half-way: this was not in the checkout before: .env")
+
+
+@pytest.mark.parametrize("flag", ["--skip-worktree", "--assume-unchanged"])
+def test_a_link_in_the_place_of_a_folder_that_git_was_told_not_to_look_at_is_kept(
+    repo: Path, tmp_path: Path, flag: str
+) -> None:
+    before = _commit(repo, "a folder", "part/env")
+    _write(repo, "part/env", "newer\n")
+    _run(repo, "commit", "-q", "-a", "-m", "newer")
+    tip = _run(repo, "rev-parse", "HEAD")
+    _run(repo, "reset", "-q", "--hard", before)
+    _run(repo, "update-index", flag, "part/env")
+    shutil.rmtree(repo / "part")
+    (tmp_path / "elsewhere").mkdir()
+    try:
+        (repo / "part").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    except OSError:
+        pytest.skip("this system makes no symbolic links")
+    _ignore(repo, "part")
+
+    task, choice = _start(repo, base=tip)
+
+    assert (repo / "part").is_symlink()
+    _expect(repo, task, choice, "part")
+
+
+def test_a_changed_file_outside_of_a_sparse_checkout_is_kept(repo: Path) -> None:
+    before = _commit(repo, "a folder", "part/env")
+    _run(repo, "rm", "-q", "-r", "part")
+    tip = _commit(repo, "no folder")
+    _run(repo, "reset", "-q", "--hard", before)
+    _run(repo, "config", "sparse.expectFilesOutsideOfPatterns", "true")
+    _run(repo, "sparse-checkout", "set", "--no-cone", "/*", "!/part")
+    mine = _write(repo, "part/env", "mine\n")
+
+    task, choice = _start(repo, base=tip)
+
+    assert mine.read_text(encoding="utf-8") == "mine\n"
+    _expect(repo, task, choice, "part/env")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs an executable hook")
 def test_a_checkout_that_a_hook_changed_is_named_and_left_as_it_is(repo: Path) -> None:
     _ahead(repo, "app.lock")
     _failing_hook(repo, "echo changed >> app.lock")
