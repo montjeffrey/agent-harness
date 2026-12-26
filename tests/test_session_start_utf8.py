@@ -209,6 +209,7 @@ def test_a_lone_surrogate_in_a_path_is_written_as_a_replacement_character(tmp_pa
         assert "half\ufffd" in run.stdout.decode("utf-8")
 
 
+@pytest.mark.skipif(os.name == "nt", reason="LC_ALL sets no locale on Windows, where paths are not bytes")
 def test_the_c_locale_keeps_the_bytes_of_a_path_that_is_not_text(tmp_path: Path) -> None:
     home = tmp_path / "half\udcff"
     try:
