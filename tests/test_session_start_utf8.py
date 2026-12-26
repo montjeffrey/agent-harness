@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -209,7 +210,6 @@ def test_a_lone_surrogate_in_a_path_is_written_as_a_replacement_character(tmp_pa
         assert "half\ufffd" in run.stdout.decode("utf-8")
 
 
-@pytest.mark.skipif(os.name == "nt", reason="LC_ALL sets no locale on Windows, where paths are not bytes")
 def test_the_c_locale_keeps_the_bytes_of_a_path_that_is_not_text(tmp_path: Path) -> None:
     home = tmp_path / "half\udcff"
     try:
@@ -219,7 +219,20 @@ def test_the_c_locale_keeps_the_bytes_of_a_path_that_is_not_text(tmp_path: Path)
 
     run = _run(home, AUTO, "status", LC_ALL="C")
 
-    assert b"state folder: " + os.fsencode(home) in run.stdout, run.stderr
+    # A path on Windows is not made of bytes, so there is nothing to keep.
+    expected = str(home).replace("\udcff", "\ufffd").encode() if os.name == "nt" else os.fsencode(home)
+    assert b"state folder: " + expected in run.stdout, (run.stdout, run.stderr)
+
+
+def test_the_default_error_handler_of_a_windows_pipe_writes_valid_utf8(monkeypatch: pytest.MonkeyPatch) -> None:
+    out = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="surrogateescape")
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(console, "os", SimpleNamespace(name="nt"))
+
+    console.utf8_output()
+    print("half\udcff", end="", flush=True)
+
+    assert out.buffer.getvalue().decode("utf-8") == "half\ufffd"
 
 
 def test_a_repository_named_with_a_lone_surrogate_keeps_its_graph_line(tmp_path: Path, home: Path) -> None:
