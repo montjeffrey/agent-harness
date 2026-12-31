@@ -266,7 +266,7 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
 - A start that fails or is interrupted with Ctrl-C is undone: the checkout goes
   back to its branch, and the new branch and worktree are removed. Where that is
   not possible or could overwrite a file, for example one that a hook made, the
-  error says what stays.
+  error says what stays, and why the start failed also when undoing it fails.
 - Curation compares an agent's note with the entries that are already decided,
   not only with other proposals. One that repeats an accepted entry is rejected
   as a duplicate. With `{"memory_acceptance": "auto"}`, one that repeats an entry
