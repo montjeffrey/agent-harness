@@ -42,6 +42,10 @@ every day on `main` too, with their newest versions.
 - Keep each pull request small and focused on one change. Unrelated cleanups
   belong in their own pull request.
 - Add or update tests in `tests/` for any behavior change or bug fix.
+  At least one of them has to fail without the change: CI runs the test files you
+  changed on the old code too (`python ci/failing_first.py`, for the
+  last commit). When there can be no such test, as in a pure refactoring, end a
+  commit message with the line `No-failing-test: <reason>`.
 - Update the README, `docs/` or `CHANGELOG.md` when user-visible behavior
   changes.
 - CI must pass on all matrix entries before a pull request is merged.

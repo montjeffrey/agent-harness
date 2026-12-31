@@ -35,7 +35,7 @@ jobs:
           python -m pip list
 
       - name: Scan the Python code
-        run: bandit -q -r harness hooks install.py -lll -b .github/bandit-baseline.json
+        run: bandit -q -r harness hooks install.py ci -lll -b .github/bandit-baseline.json
 
       # Also when `bandit` found something, so that one finding does not hide another.
       - name: Scan the workflows
