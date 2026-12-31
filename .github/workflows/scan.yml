@@ -1,0 +1,45 @@
+name: Daily scan
+
+# ci.yml scans every pull request with fixed scanner versions, so that a new
+# rule cannot fail a change that has nothing to do with it. This one scans the
+# default branch with the newest versions, and `zizmor` asks GitHub which
+# actions have a known vulnerability. Both can find something in old code.
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths: [.github/workflows/scan.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: daily security scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+
+      - name: Install the newest scanners
+        run: |
+          python -m pip install bandit zizmor
+          python -m pip list
+
+      - name: Scan the Python code
+        run: bandit -q -r harness hooks install.py -lll -b .github/bandit-baseline.json
+
+      # Also when `bandit` found something, so that one finding does not hide another.
+      - name: Scan the workflows
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: zizmor .github/workflows

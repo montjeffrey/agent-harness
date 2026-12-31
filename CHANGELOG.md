@@ -31,7 +31,8 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
   worktree. A target that the command line does not state is allowed. Re-run
   `agent-harness-setup` to register the wider matcher, or
   `agent-harness-install --hooks` where a project's own settings hold the hooks.
-- `bandit` and `zizmor` run on every pull request.
+- `bandit` and `zizmor` run on every pull request, and every day on `main` with
+  their newest versions.
 - `agent-harness-footprint` (`harness/footprint.py`): the memory each agent
   session holds, by role (client, harness server, gate, other servers, other
   children), then free commit and headroom. `--json` gives the same data.
