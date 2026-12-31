@@ -394,6 +394,30 @@ def test_undoing_a_start_keeps_what_a_hook_made(repo: Path, monkeypatch: pytest.
     )
 
 
+@pytest.mark.parametrize("worktree_mode", ["always", "never"])
+def test_a_record_that_cannot_be_read_does_not_hide_why_a_start_failed(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, worktree_mode: str
+) -> None:
+    _ahead(repo, "new.py")
+
+    def full_disk(*_args: object) -> None:
+        def unreadable(*_args: object) -> list[work.Task]:
+            raise work.WorkError("cannot read the record")
+
+        monkeypatch.setattr(work, "_load_tasks", unreadable)
+        raise work.WorkError("disk full")
+
+    monkeypatch.setattr(work, "_save_tasks", full_disk)
+
+    with pytest.raises(work.WorkError) as caught:
+        _start(repo, worktree_mode=worktree_mode)
+
+    branches = _run(repo, "branch", "--list", "codex/*", "--format=%(refname:short)").splitlines()
+    assert len(branches) == 1
+    said = str(caught.value)
+    assert said.startswith("disk full; ") and branches[0] in said and said.endswith("cannot read the record")
+
+
 def test_an_ignored_file_that_a_stopped_switch_wrote_is_named(repo: Path) -> None:
     _ahead(repo, ".env", "z.bin")
     _ignore(repo, ".env")

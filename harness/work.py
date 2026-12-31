@@ -664,7 +664,10 @@ def _abandon(repo: Repository, branch: str, worktree: Path | None, exc: BaseExce
     stays = [f"undoing it was interrupted: the branch {branch} and files in {worktree or repo.root} may stay"]
     for _ in range(3):
         with contextlib.suppress(KeyboardInterrupt):  # pressed again: the undoing goes on
-            stays = _undo(repo, branch, worktree)
+            try:
+                stays = _undo(repo, branch, worktree)
+            except WorkError as failed:  # such as a record that cannot be read: the task may be in it
+                stays = [f"it could not be undone: the branch {branch} and files in {worktree or repo.root} may stay: {failed}"]
             if worktree is None:
                 stays = [*stays, *_lock_left(repo)]
             break
