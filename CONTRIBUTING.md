@@ -33,6 +33,9 @@ runs `tests/test_mcp_stdio.py` and `tests/test_mcp_gate.py`, which drive a real
 MCP server. The `test` job skips the gate's tests and the server tests that need
 chromadb.
 
+A third job runs `bandit` and `zizmor`. `.github/workflows/scan.yml` runs them
+every day on `main` too, with their newest versions.
+
 ## Pull requests
 
 - Branch from `main` and open a pull request against `main`.
