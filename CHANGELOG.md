@@ -33,6 +33,8 @@ pushed tag `vX.Y.Z` doesn't match) before anything is published.
   `agent-harness-install --hooks` where a project's own settings hold the hooks.
 - `bandit` and `zizmor` run on every pull request, and every day on `main` with
   their newest versions.
+- CI runs the test files that a pull request changes on the old code too, and
+  asks for one that fails there (`ci/failing_first.py`).
 - `agent-harness-footprint` (`harness/footprint.py`): the memory each agent
   session holds, by role (client, harness server, gate, other servers, other
   children), then free commit and headroom. `--json` gives the same data.
