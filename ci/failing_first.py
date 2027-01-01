@@ -6,22 +6,26 @@ pass on the new code and fail on the old. A change that cannot have such a test,
 like a pure refactoring, says why in a line at the end of a commit message:
 
     No-failing-test: moves a function, behavior stays the same
+
+Each run loads this file as a pytest plugin too, which writes down the results.
 """
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
 import tempfile
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 CODE_SUFFIXES = (".py", ".sh", ".ps1")
 TRAILER = "No-failing-test"
 TIMEOUT_S = 600
 SHOWN = 10
+REPORT = "FAILING_FIRST_REPORT"  # the variable with the path that the plugin writes to
 
 
 class CheckError(Exception):
@@ -32,7 +36,25 @@ class CheckError(Exception):
 class Results:
     passed: frozenset[str]
     failed: frozenset[str]
-    unloaded: frozenset[str]  # test files, as pytest names them: `tests.test_x`
+    unloaded: frozenset[str]  # test files
+
+
+# The plugin. It writes at the end, when no test has anything replaced any more.
+seen: list[tuple[str, str]] = []
+
+
+def pytest_collectreport(report: Any) -> None:
+    if report.failed:
+        seen.append((report.nodeid, "unloaded"))
+
+
+def pytest_runtest_logreport(report: Any) -> None:
+    if report.failed or report.when == "call":
+        seen.append((report.nodeid, report.outcome))
+
+
+def pytest_sessionfinish() -> None:
+    Path(os.environ[REPORT]).write_text(json.dumps(seen), encoding="utf-8")
 
 
 def git(repo: Path, *args: str) -> str:
@@ -65,9 +87,10 @@ def stated_reason(repo: Path, base: str, head: str) -> str | None:
 def start_pytest(tree: Path, files: list[str], report: Path, log: Path) -> subprocess.Popen[bytes]:
     command = [
         sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
-        "--continue-on-collection-errors", f"--junitxml={report}", *files,
+        "-p", Path(__file__).stem, f"--rootdir={tree}", "--continue-on-collection-errors", *files,
     ]
-    env = {**os.environ, "PYTHONPATH": str(tree), "PYTHONDONTWRITEBYTECODE": "1"}
+    path = os.pathsep.join([str(tree), str(Path(__file__).resolve().parent)])
+    env = {**os.environ, "PYTHONPATH": path, "PYTHONDONTWRITEBYTECODE": "1", REPORT: str(report)}
     with log.open("wb") as out:
         return subprocess.Popen(command, cwd=tree, env=env, stdout=out, stderr=subprocess.STDOUT)
 
@@ -79,25 +102,17 @@ def finish_pytest(run: subprocess.Popen[bytes], report: Path, log: Path, which: 
         raise CheckError(f"the tests on the {which} code did not end within {TIMEOUT_S} seconds") from None
     try:
         return read_report(report)
-    except (OSError, ET.ParseError):
+    except (OSError, ValueError):
         tail = log.read_text(encoding="utf-8", errors="replace")[-2000:]
         raise CheckError(f"pytest left no report for the {which} code:\n{tail}") from None
 
 
 def read_report(report: Path) -> Results:
-    passed: set[str] = set()
-    failed: set[str] = set()
-    unloaded: set[str] = set()
-    for case in ET.parse(report).iter("testcase"):
-        where, name = case.get("classname") or "", case.get("name") or ""
-        if case.find("failure") is None and case.find("error") is None:
-            if case.find("skipped") is None:
-                passed.add(f"{where}::{name}")
-        elif where:
-            failed.add(f"{where}::{name}")
-        else:  # pytest reports a file that it cannot load without a class name
-            unloaded.add(name)
-    return Results(frozenset(passed - failed), frozenset(failed), frozenset(unloaded))
+    names: dict[str, set[str]] = {"passed": set(), "failed": set(), "skipped": set(), "unloaded": set()}
+    for name, outcome in json.loads(report.read_text(encoding="utf-8")):
+        names[outcome].add(name)
+    failed = names["failed"]  # also when only the cleaning up after the test did
+    return Results(frozenset(names["passed"] - failed), frozenset(failed), frozenset(names["unloaded"]))
 
 
 def run_both(repo: Path, base: str, head: str, files: list[str]) -> tuple[Results, Results]:
@@ -111,9 +126,9 @@ def run_both(repo: Path, base: str, head: str, files: list[str]) -> tuple[Result
             git(trees["old"], "rm", "-r", "-q", "--ignore-unmatch", "tests")
             git(trees["old"], "checkout", head, "--", "tests")
             for which, tree in trees.items():
-                runs[which] = start_pytest(tree, files, root / f"{which}.xml", root / f"{which}.log")
+                runs[which] = start_pytest(tree, files, root / f"{which}.json", root / f"{which}.log")
             old, new = (
-                finish_pytest(runs[which], root / f"{which}.xml", root / f"{which}.log", which) for which in trees
+                finish_pytest(runs[which], root / f"{which}.json", root / f"{which}.log", which) for which in trees
             )
             return old, new
         finally:
@@ -130,6 +145,11 @@ def run_both(repo: Path, base: str, head: str, files: list[str]) -> tuple[Result
 def listed(names: list[str]) -> str:
     more = [f"  and {len(names) - SHOWN} more"] if len(names) > SHOWN else []
     return "\n".join([*(f"  {name}" for name in names[:SHOWN]), *more])
+
+
+def plain(text: str) -> str:
+    """`text` with everything but line ends and printable ASCII escaped, for the log."""
+    return "".join(c if c == "\n" or " " <= c <= "~" else c.encode("unicode_escape").decode("ascii") for c in text)
 
 
 def check(repo: Path, base: str, head: str) -> tuple[bool, str]:
@@ -151,9 +171,7 @@ def check(repo: Path, base: str, head: str) -> tuple[bool, str]:
         return True, f"{len(proof)} of {len(new.passed)} tests fail without the change:\n{listed(proof)}"
     # A test file for a new module cannot load without it. That shows that the
     # tests need the change, not that each of them checks something.
-    waiting = sorted(
-        module for module in old.unloaded if any(test.startswith((f"{module}::", f"{module}.")) for test in new.passed)
-    )
+    waiting = sorted(old.unloaded & {test.split("::", 1)[0] for test in new.passed})
     if waiting:
         return True, f"These test files need the new code to load, so no single test was seen failing:\n{listed(waiting)}"
     return False, f"No test fails without the change: {len(new.passed)} pass on the new code. {ask}"
@@ -174,7 +192,7 @@ def main(argv: list[str] | None = None) -> int:
         passed, message = check(args.repo, base, head)
     except CheckError as exc:
         passed, message = False, f"The check has no result: {exc}"
-    print(message.encode("ascii", "backslashreplace").decode("ascii"))
+    print(plain(message))
     return 0 if passed else 1
 
 
