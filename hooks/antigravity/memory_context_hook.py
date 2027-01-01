@@ -1,14 +1,22 @@
-"""Inject one bounded project-memory packet into a new Antigravity turn.
+"""Inject one bounded project-memory packet when an Antigravity session starts.
 
-Antigravity's ``PreInvocation`` event runs before *every* model call.  The
-``invocationNum`` guard is therefore essential: only invocation zero receives
-the packet; later invocations return an empty JSON object.  This keeps a
-session's memory cost bounded rather than repeating the same context in every
-agent loop iteration.
+Registered on agy's ``SessionStart`` event, which fires once per
+conversation, so the packet costs one Python process per session instead of
+one per model call. The packet goes in as a ``systemMessage`` step: agy's
+hooks doc deprecates ``ephemeralMessage``, and a system message persists in
+the conversation across turns.
 
-The hook follows Antigravity's JSON-on-stdin / JSON-on-stdout contract and is
-fail-open.  A malformed hook input or unreadable project memory must never
-prevent ordinary agent work.
+The session is named by agy's ``rootConversationId`` (``conversationId`` when
+that is absent). Like Claude Code's hook, this one prints that id for
+``work_start``, records the session-start and handoff markers the Stop hook
+diffs against, and starts the daily telemetry collection.
+
+A plugin ``hooks.json`` written by an older setup still points
+``PreInvocation`` at this script; that event is still honoured on invocation
+zero only, so updating a checkout without re-running setup does not silently
+drop the packet.
+
+The hook is fail-open: malformed input or unreadable memory yields ``{}``.
 """
 
 from __future__ import annotations
@@ -18,57 +26,74 @@ import os
 import sys
 from pathlib import Path
 
-from hooks.claude import memory_context_hook
+_ROOT = str(Path(__file__).resolve().parents[2])
+if sys.path[:1] != [_ROOT]:  # this checkout, never a stale installed copy
+    sys.path.insert(0, _ROOT)
+
+from hooks.antigravity import _payload  # noqa: E402
+from hooks.claude import memory_context_hook  # noqa: E402
 
 DEFAULT_MAX_CHARS = 2000
 
 
-def _project_root(workspace: Path) -> Path:
-    """Return the nearest project/memory root above an Antigravity workspace."""
-    try:
-        current = workspace.resolve()
-    except OSError:
-        return workspace
+def _event(payload: dict) -> str | None:
+    event = payload.get("hookEventName")
+    if event is None and "invocationNum" in payload:
+        return "PreInvocation"  # older agy builds sent no event name
+    return event if isinstance(event, str) else None
 
-    for candidate in (current, *current.parents):
-        if (candidate / ".agent-harness").is_dir() or (candidate / ".git").exists():
-            return candidate
-    return current
+
+def _start_session(root: Path, session: str | None) -> None:
+    """Markers and telemetry, as Claude Code's SessionStart hook does them."""
+    if session:
+        try:
+            memory_context_hook.record_session_start(root, session)
+        except Exception:  # noqa: BLE001 -- a marker is a nicety; the packet is the job
+            pass
+        try:
+            memory_context_hook.record_handoff_start(root, session)
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        memory_context_hook.start_daily_telemetry()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def render(payload: object) -> dict:
-    """Convert a PreInvocation payload into Antigravity hook output.
-
-    The function is intentionally pure from Antigravity's perspective: it
-    only reads the selected project's bounded memory and returns an ephemeral
-    message when there is useful context to inject.
-    """
-    if not isinstance(payload, dict) or payload.get("invocationNum") != 0:
+    """The hook output for one agy event: a system-message step, or ``{}``."""
+    if not isinstance(payload, dict):
+        return {}
+    event = _event(payload)
+    if event == "PreInvocation":
+        if payload.get("invocationNum") != 0:
+            return {}
+    elif event != "SessionStart":
         return {}
 
-    workspaces = payload.get("workspacePaths")
-    if not isinstance(workspaces, list):
+    start = _payload.workspace(payload)
+    if start is None:
         return {}
-    workspace = next((Path(path) for path in workspaces if isinstance(path, str)), None)
-    if workspace is None:
+    root = _payload.project_root(start)
+    if root is None:
         return {}
+    session = _payload.session_id(payload)
 
-    # Keep the tighter Antigravity startup budget local to this process.  A
-    # user-set common hook budget remains authoritative.
-    os.environ.setdefault(
-        memory_context_hook.MAX_CHARS_ENV, str(DEFAULT_MAX_CHARS)
-    )
-    packet = memory_context_hook.emit(_project_root(workspace))
-    if not packet:
+    # A tighter startup budget than Claude Code's, local to this process; a
+    # user-set budget stays authoritative.
+    os.environ.setdefault(memory_context_hook.MAX_CHARS_ENV, str(DEFAULT_MAX_CHARS))
+    if event == "SessionStart":
+        _start_session(root, session)
+    text = memory_context_hook.emit(root, session) + memory_context_hook.navigation_hint(root)
+    if not text:
         return {}
-    return {"injectSteps": [{"ephemeralMessage": packet}]}
+    return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
 
 
 def main() -> int:
-    """Run the hook and always return valid JSON with a successful exit code."""
+    """Always print one valid JSON object and exit 0."""
     try:
-        payload = json.load(sys.stdin)
-        output = render(payload)
+        output = render(_payload.read_stdin())
     except Exception:  # noqa: BLE001 - a memory adapter must fail open
         output = {}
     sys.stdout.write(json.dumps(output))

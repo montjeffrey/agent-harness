@@ -6,8 +6,9 @@ each client's thin adapter:
 * Claude Code: its existing SessionStart / graph-guard hooks and MCP entry,
   plus the user-scope memory protocol in ``~/.claude/CLAUDE.md``.
 * Codex: a user-scope stdio MCP registration through ``codex mcp add``.
-* Antigravity: a global plugin with the same MCP server and a first-invocation
-  memory-context hook.
+* Antigravity: a global plugin with the same MCP server, a SessionStart
+  memory-context hook, graph.json and work-claim guards, a Stop capture hook,
+  and the memory protocol as ``rules/AGENTS.md``.
 
 Usage:
     agent-harness-setup --agents claude,codex,antigravity
@@ -71,12 +72,68 @@ def mcp_registration(harness_root: Path, python_exe: str) -> dict:
     return bootstrap_register.render_mcp_entry(Path(harness_root).resolve(), python_exe)
 
 
+# agy's file tools, both generations (see hooks/antigravity/_payload.py).
+ANTIGRAVITY_READ_TOOLS = ("read_file", "view_file")
+ANTIGRAVITY_EDIT_TOOLS = (
+    "write_file",
+    "edit_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+)
+
+
+def _antigravity_matcher(tools: tuple[str, ...]) -> str:
+    """An anchored alternation: exact tool names whether agy searches or full-matches."""
+    return "^(?:" + "|".join(tools) + ")$"
+
+
+def render_antigravity_hooks(harness_root: Path, python_exe: str) -> dict:
+    """The plugin's ``hooks.json``: one named hook per job, each ``agent-harness-*``.
+
+    Names are namespaced because agy merges every enabled plugin's hooks into
+    one set keyed by name. ``SessionStart`` and ``Stop`` take a flat handler
+    list; ``PreToolUse`` takes matcher groups. Timeouts are seconds.
+    """
+    root = Path(harness_root).resolve()
+
+    def handler(script: str, timeout: int) -> dict:
+        command = bootstrap_register.render_hook_command(
+            python_exe, root / "hooks" / "antigravity" / script
+        )
+        return {"type": "command", "command": command, "timeout": timeout}
+
+    def guard(tools: tuple[str, ...], script: str) -> list[dict]:
+        return [{"matcher": _antigravity_matcher(tools), "hooks": [handler(script, 10)]}]
+
+    return {
+        "agent-harness-memory": {"SessionStart": [handler("memory_context_hook.py", 30)]},
+        "agent-harness-graph-guard": {
+            "PreToolUse": guard(ANTIGRAVITY_READ_TOOLS, "graph_read_guard.py")
+        },
+        "agent-harness-claim-guard": {
+            "PreToolUse": guard(ANTIGRAVITY_EDIT_TOOLS, "claim_guard.py")
+        },
+        "agent-harness-capture": {"Stop": [handler("stop_capture_hook.py", 30)]},
+    }
+
+
+def render_antigravity_rules() -> str:
+    """The memory protocol as a standalone ``rules/AGENTS.md`` for the plugin.
+
+    The same template Claude Code gets in ``~/.claude/CLAUDE.md``, without the
+    marker comments that only matter when the block is spliced into a user's
+    own file. agy caps a rule file at 24 KB and gives all always-on rules a
+    shared 20,000-token budget; the template is a small share of both.
+    """
+    template = (resources.files("templates") / "MEMORY.protocol.md").read_text(encoding="utf-8")
+    lines = [line for line in template.splitlines() if not line.startswith("<!-- agent-harness:")]
+    return "\n".join(lines).strip() + "\n"
+
+
 def render_antigravity_plugin(harness_root: Path, python_exe: str) -> dict[str, str]:
     """Return the complete managed Antigravity plugin, without writing it."""
     root = Path(harness_root).resolve()
-    hook_command = bootstrap_register.render_hook_command(
-        python_exe, root / "hooks" / "antigravity" / "memory_context_hook.py"
-    )
     server = mcp_registration(root, python_exe)
     return {
         "plugin.json": json.dumps(
@@ -90,17 +147,8 @@ def render_antigravity_plugin(harness_root: Path, python_exe: str) -> dict[str, 
         + "\n",
         "mcp_config.json": json.dumps({"mcpServers": {MCP_SERVER_NAME: server}}, indent=2)
         + "\n",
-        "hooks.json": json.dumps(
-            {
-                "agent-harness-memory": {
-                    "PreInvocation": [
-                        {"type": "command", "command": hook_command, "timeout": 10}
-                    ]
-                }
-            },
-            indent=2,
-        )
-        + "\n",
+        "hooks.json": json.dumps(render_antigravity_hooks(root, python_exe), indent=2) + "\n",
+        "rules/AGENTS.md": render_antigravity_rules(),
     }
 
 
