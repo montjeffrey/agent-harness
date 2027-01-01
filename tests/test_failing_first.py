@@ -50,7 +50,7 @@ def _check(repo: Path, *args: str) -> tuple[int, str]:
 
 def test_a_test_that_fails_without_the_change_is_named(repo: Path) -> None:
     _commit(repo, {"code_here.py": NEW_CODE, "tests/test_old.py": FAILS_ON_OLD})
-    assert _check(repo) == (0, "1 of 2 tests fail without the change:\n  tests.test_old::test_three\n")
+    assert _check(repo) == (0, "1 of 2 tests fail without the change:\n  tests/test_old.py::test_three\n")
 
 
 def test_a_test_that_also_passes_without_the_change_is_not_enough(repo: Path) -> None:
@@ -103,6 +103,12 @@ def test_a_reason_has_to_be_given_at_the_end_of_the_message(repo: Path, message:
     assert _check(repo)[0] == 1
 
 
+def test_a_reason_is_printed_without_control_characters(repo: Path) -> None:
+    _commit(repo, {"code_here.py": NEW_CODE}, "tidy\n\nNo-failing-test: one\x1b[2K\ttwo \u00e9")
+    said = "No failing test, and the commit message says why: one\\x1b[2K\\ttwo \\xe9\n"
+    assert _check(repo) == (0, said)
+
+
 def test_a_reason_of_an_earlier_change_does_not_count(repo: Path) -> None:
     _commit(repo, {"README.md": "two\n"}, "docs\n\nNo-failing-test: only words")
     _commit(repo, {"code_here.py": NEW_CODE})
@@ -115,7 +121,7 @@ def test_a_test_file_for_a_new_module_is_told_apart(repo: Path) -> None:
     code, said = _check(repo)
     assert code == 0
     assert said == (
-        "These test files need the new code to load, so no single test was seen failing:\n  tests.test_fresh\n"
+        "These test files need the new code to load, so no single test was seen failing:\n  tests/test_fresh.py\n"
     )
 
 
@@ -123,7 +129,7 @@ def test_a_file_that_cannot_load_does_not_hide_a_failing_test(repo: Path) -> Non
     fresh = "import fresh\n\n\ndef test_it():\n    assert fresh.ONE == 1\n"
     changed = {"code_here.py": NEW_CODE, "tests/test_old.py": FAILS_ON_OLD}
     _commit(repo, {**changed, "fresh.py": "ONE = 1\n", "tests/test_fresh.py": fresh})
-    assert _check(repo) == (0, "1 of 3 tests fail without the change:\n  tests.test_old::test_three\n")
+    assert _check(repo) == (0, "1 of 3 tests fail without the change:\n  tests/test_old.py::test_three\n")
 
 
 @pytest.mark.parametrize("text", [FAILS_ON_OLD.replace("== 6", "== 7"), "import missing_module\n"])
@@ -131,13 +137,13 @@ def test_a_test_has_to_pass_with_the_change(repo: Path, text: str) -> None:
     _commit(repo, {"code_here.py": NEW_CODE, "tests/test_old.py": text})
     code, said = _check(repo)
     assert code == 1
-    assert said.startswith("These do not pass on the new code:\n  tests.test_old")
+    assert said.startswith("These do not pass on the new code:\n  tests/test_old.py")
 
 
 def test_a_helper_that_the_new_test_needs_is_there_for_the_old_code(repo: Path) -> None:
     helped = "from helper import SIX\n" + FAILS_ON_OLD.replace("== 6", "== SIX")
     _commit(repo, {"code_here.py": NEW_CODE, "tests/helper.py": "SIX = 6\n", "tests/test_old.py": helped})
-    assert _check(repo) == (0, "1 of 2 tests fail without the change:\n  tests.test_old::test_three\n")
+    assert _check(repo) == (0, "1 of 2 tests fail without the change:\n  tests/test_old.py::test_three\n")
 
 
 def test_a_file_that_left_the_tests_folder_is_not_there_for_the_old_code(repo: Path) -> None:
@@ -148,6 +154,16 @@ def test_a_file_that_left_the_tests_folder_is_not_there_for_the_old_code(repo: P
     assert _check(repo)[0] == 1
 
 
+def test_a_test_that_replaces_what_writing_needs_is_still_counted(repo: Path) -> None:
+    test = FAILS_ON_OLD.replace("def test_three():", "def test_three(monkeypatch):\n    _replace(monkeypatch)")
+    replace = (
+        "import os\n\n\ndef _replace(monkeypatch):\n    monkeypatch.setattr('builtins.open', None)\n"
+        "    for name in list(os.environ):\n        monkeypatch.delenv(name)\n\n\n"
+    )
+    _commit(repo, {"code_here.py": NEW_CODE, "tests/test_old.py": replace + test})
+    assert _check(repo) == (0, "1 of 2 tests fail without the change:\n  tests/test_old.py::test_three\n")
+
+
 def test_a_program_that_a_test_starts_gets_the_same_code(repo: Path) -> None:
     started = (
         "import subprocess\nimport sys\n\n\ndef test_three(tmp_path):\n"
@@ -156,7 +172,7 @@ def test_a_program_that_a_test_starts_gets_the_same_code(repo: Path) -> None:
         "    assert run.stdout.strip() == '6', run.stderr\n"
     )
     _commit(repo, {"code_here.py": NEW_CODE, "tests/test_new.py": started})
-    assert _check(repo) == (0, "1 of 1 tests fail without the change:\n  tests.test_new::test_three\n")
+    assert _check(repo) == (0, "1 of 1 tests fail without the change:\n  tests/test_new.py::test_three\n")
 
 
 def test_the_checkout_stays_as_it_is(repo: Path) -> None:
