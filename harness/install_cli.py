@@ -52,11 +52,11 @@ HOOK_FRAGMENT_PATH = resources.files("hooks.claude") / "settings-fragment.json"
 MARKER_START = "<!-- agent-harness:start -->"
 MARKER_END = "<!-- agent-harness:end -->"
 
-VAULT_README_TEMPLATE = """# Agent <-> Human Vault Pipeline
+VAULT_README_TEMPLATE = """# Agent <-> Human Blueprint Pipeline
 
 This folder is the shared surface between AI agents and a human reviewer.
-If the project root is an Obsidian vault, everything here renders natively --
-wikilinks, checkboxes, and graph view included.
+Everything here is plain Markdown: read and edit it in any editor. No
+note-taking app or extra setup is involved.
 
 ## The loop
 
@@ -65,7 +65,7 @@ harness stops an agent from writing code before a blueprint's `Status:` field
 says `Approved`. The loop below only works if agents choose to follow it.
 
 ```
-[ Codebase ] --(graph refresh)--> [ this vault ] --(human review)--> [ Approved ]
+[ Codebase ] --(graph refresh)--> [ blueprints ] --(human review)--> [ Approved ]
      ^                                                                    |
      +---------------------(agent executes approved blueprint)-----------+
 ```
