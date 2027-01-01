@@ -110,7 +110,7 @@ jobs:
 
       # Not the package itself: each run has to import its own version of it.
       - name: Install pytest
-        run: python -m pip install "pytest>=8"
+        run: python -m pip install pytest==9.2.0
 
       - name: Look for a test that fails without the change
         run: python ci/failing_first.py
